@@ -282,6 +282,7 @@ jobs:
 
       - name: Publish web data plane to R2 (parquet for api.philokalia.ai)
         if: ${{ !cancelled() }}
+        timeout-minutes: 30   # normally ~6 min; the prediction-inputs export below is capped at 15
         env:
           EUPHEMIA_DATA_STORE: duckdb   # reads the run-local DuckDB only (fill → run → transfer)
           EUPHEMIA_DUCKDB_PATH: ${{ env.RUN_DIR }}/inputs.duckdb
@@ -305,9 +306,10 @@ jobs:
           # model: drivers + prediction + reference + actuals, additive contract,
           # bin/export_prediction_inputs.jl). Reuses the ML fetch machinery; it
           # hits open-meteo, so a transient fetch failure must NOT block the core
-          # web-data publish — non-fatal, the manifest below still uploads last.
-          julia --project=. bin/export_prediction_inputs.jl \
-            || echo "::warning::prediction-inputs export failed — core web data still published"
+          # web-data publish — non-fatal and capped at 15 min (2026-11-29 19:30 entsoe run: the public
+          # gap-fill was rate-limited (429) for 2 h 16 min and the job timed out before the push below).
+          timeout 15m julia --project=. bin/export_prediction_inputs.jl \
+            || echo "::warning::prediction-inputs export failed or timed out — core web data still published"
           # Model-card VALID scores + per-lead skill (pillars 2-4, additive JSON
           # under v1/inputs/). Pure file work (no DB/open-meteo) but kept non-fatal
           # so a parse hiccup never blocks the core web-data publish.
