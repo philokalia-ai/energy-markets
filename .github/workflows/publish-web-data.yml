@@ -115,8 +115,8 @@ jobs:
           INPUTS_BACK_DAYS: ${{ inputs.inputs_back_days }}
           EUPHEMIA_OPENMETEO_PREVRUNS_URL: "http://open-meteo.weather.svc.cluster.local/v1/forecast"
         run: |
-          julia --project=. bin/export_prediction_inputs.jl \
-            || echo "::warning::prediction-inputs export failed — core web data still published"
+          timeout 15m julia --project=. bin/export_prediction_inputs.jl \
+            || echo "::warning::prediction-inputs export failed or timed out — core web data still published"
 
       - name: Stage record books additively
         if: ${{ steps.gate.outputs.go == 'true' && (inputs.books_dir != 'none') }}
