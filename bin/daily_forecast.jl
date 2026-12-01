@@ -264,6 +264,40 @@ function atc_row_count(t0::DateTime, t1::DateTime, zones::Vector{String})
 end
 
 """
+    jao_day_coverage(day, w1) -> Dict(ccr => (hours_D, hours_Dm1))
+
+Distinct JAO maxBEX hours per CCR in the delivery day's own UTC hours [D 00:00, w1) and, for the
+CCR set, in the previous UTC day [D-1 00:00, D 00:00).
+"""
+function jao_day_coverage(day::Date, w1::DateTime)
+    df = Euphemia.sql2df_with_retry("""
+        SELECT ccr,
+               COUNT(DISTINCT date_trunc('hour', date_time_utc)) FILTER (WHERE date_time_utc >= (\$1::timestamp AT TIME ZONE 'UTC')) AS h_d,
+               COUNT(DISTINCT date_trunc('hour', date_time_utc)) FILTER (WHERE date_time_utc <  (\$1::timestamp AT TIME ZONE 'UTC')) AS h_prev
+        FROM jao.max_exchanges
+        WHERE date_time_utc >= ((\$1::timestamp - INTERVAL '1 day') AT TIME ZONE 'UTC')
+          AND date_time_utc < (\$2::timestamp AT TIME ZONE 'UTC')
+        GROUP BY ccr
+        """, Any[DateTime(day), w1])
+    return Dict{String,Tuple{Int,Int}}(String(r.ccr) => (Int(r.h_d), Int(r.h_prev)) for r in eachrow(df))
+end
+
+"""
+    jao_day_ready(cov, own_hours; slack=2) -> (Bool, String)
+
+Pure rule for EUPHEMIA_REQUIRE_JAO: every CCR that published the previous UTC day must cover at least
+`own_hours - slack` of the delivery day's own UTC hours. Rows of the previous JAO business day never count.
+"""
+function jao_day_ready(cov::AbstractDict, own_hours::Integer; slack::Integer=2)
+    ccrs = sort([c for (c, (_, hp)) in cov if hp > 0])
+    isempty(ccrs) && return (false, "no JAO rows for the previous day either")
+    need = max(1, own_hours - slack)
+    short = [c for c in ccrs if first(cov[c]) < need]
+    desc = join(("$c $(first(cov[c]))/$own_hours h" for c in ccrs), ", ")
+    return (isempty(short), desc)
+end
+
+"""
 Zones already present in the (market_date, lead_days, input_mode) slice — at
 ANY code_version (cv-agnostic no-clobber: a slice frozen under an earlier
 code_version must never be rewritten by a later one).
@@ -1355,21 +1389,23 @@ function main()
         res_present = day_res_present[day]
         atc_rows = atc_row_count(w0, w1, ZONES)
         if REQUIRE_JAO
-            n_jao = try
-                Int(Euphemia.sql2df_with_retry("""
-                    SELECT COUNT(*) AS n FROM jao.max_exchanges
-                    WHERE date_time_utc >= (\$1::timestamp AT TIME ZONE 'UTC')
-                      AND date_time_utc < (\$2::timestamp AT TIME ZONE 'UTC')
-                    """, [w0, w1]).n[1])
+            # The delivery day's OWN JAO publication (replay-1126): the Athens window starts at
+            # 22:00/21:00 UTC on D-1, and those first hours belong to the PREVIOUS JAO business day,
+            # published a day earlier — counting them let the check pass on 26 Nov (248 rows of
+            # 25 Nov 22:00-23:59) and 19 Nov while D's maxBEX was not out yet. Count distinct hours
+            # per CCR from UTC midnight of D to the window end, for every CCR that published D-1.
+            cov = try
+                jao_day_coverage(day, w1)
             catch
-                0
+                Dict{String,Tuple{Int,Int}}()
             end
-            if n_jao == 0
-                println("  ⏭  EUPHEMIA_REQUIRE_JAO: no JAO flow-based capacities for $day yet — " *
+            ok, why = jao_day_ready(cov, Dates.value(w1 - DateTime(day)) ÷ 3_600_000)
+            if !ok
+                println("  ⏭  EUPHEMIA_REQUIRE_JAO: JAO flow-based capacities for $day not published yet ($why) — " *
                         "skipping (a later run without the requirement will produce the slice)")
                 continue
             end
-            println("  🧭 JAO flow-based capacities present for $day ($n_jao rows)")
+            println("  🧭 JAO flow-based capacities present for $day ($why)")
         end
         # PRE-GATE: tomorrow's Day-ahead ATC is not yet published, so the gate
         # must not block on it — the demonstrated-capability fallback supplies
