@@ -398,11 +398,12 @@ expected market-day hours). The realized guard is re-checked immediately
 before the write (the horizon may have advanced during a long solve), and the
 HOUR-LEVEL guard refuses any row at or before `prediction_made`.
 
-PROVISIONAL (live only; see `PROVISIONAL_REASONS`): every live write deletes the
-(market_date, lead) slice's provisional twins (`<base>+…`, any code_version) — a later
-provisional write replaces the earlier one WHOLE, a plain write supersedes it. A
-provisional `input_mode` needs its `provisional` records (each with a "reason" among the
-mode's suffixes), kept in the transfer op as provenance.
+PROVISIONAL (live only; see `PROVISIONAL_REASONS`): under the results DuckDB (the production
+path: fill → run → transfer) every live write deletes the (market_date, lead) slice's
+provisional twins (`<base>+…`, any code_version) — a later provisional write replaces the
+earlier one WHOLE, a plain write supersedes it. A provisional `input_mode` needs its
+`provisional` records (each with a "reason" among the mode's suffixes), kept in the transfer
+op as provenance. The legacy direct-Postgres branch refuses provisional slices.
 """
 function write_forecast!(market_date::Date, lead_days::Int, prediction_made::DateTime,
                          zone_hourly::Dict{String,Dict{DateTime,Float64}},
@@ -461,6 +462,10 @@ function write_forecast!(market_date::Date, lead_days::Int, prediction_made::Dat
         return write_forecast_duckdb!(market_date, lead_days, prediction_made, zone_hourly, input_mode;
                                       is_retro=is_retro, reset_tag=reset_tag, retro_of_utc=retro_of_utc,
                                       alongside=alongside, supersede=supersede, provisional=provisional)
+    # Legacy direct-Postgres writer (owner rule: DuckDB sits between Postgres and Julia): it knows nothing of
+    # provisional slices — their replacement lives only in the results DuckDB + transfer path, which production uses.
+    isempty(reasons) || error("provisional slice '$input_mode': provisional slices are written only through the " *
+                              "run-local results DuckDB + transfer (EUPHEMIA_RESULTS_DB), never directly to Postgres")
     n_inserted = 0
     Euphemia.withdb() do cnx
         # The write path (:insert / :refuse / :supersede) is decided by the pure
@@ -542,17 +547,12 @@ function write_forecast!(market_date::Date, lead_days::Int, prediction_made::Dat
             else
                 # :insert (LIVE write) — cv-agnostic clear of the live slice,
                 # scoped to the zones being written so a partial-slice top-up
-                # never destroys the frozen zones' vintage; the provisional twins
-                # (`<base>+…`, incl. this slice when it is provisional) go whole.
+                # never destroys the frozen zones' vintage.
                 LibPQ.execute(cnx, """
                     DELETE FROM simulations.forecast_prices
                     WHERE market_date = \$1 AND lead_days = \$2 AND input_mode = \$3
                       AND is_retro = false AND bidding_zone = ANY(\$4)
                 """, [market_date, lead_days, input_mode, collect(keys(zone_hourly))])
-                LibPQ.execute(cnx, """
-                    DELETE FROM simulations.forecast_prices
-                    WHERE market_date = \$1 AND lead_days = \$2 AND input_mode LIKE \$3 AND is_retro = false
-                """, [market_date, lead_days, base * "+%"])
             end
             # One multi-row INSERT per zone (96 slots at quarter resolution: one statement, not 96).
             for (zone, hourly) in zone_hourly
