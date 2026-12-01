@@ -229,55 +229,56 @@ include(joinpath(@__DIR__, "..", "bin", "forecast_common.jl"))
         @test !ok
         @test occursin("ATC", reason)
 
-        # LOAD FILL: a short zone that IS model-fillable no longer blocks the day
+        # CARRY: a short-load zone that carries its last known value no longer blocks the day
         short_ro = Dict("GR" => 24, "BG" => 24, "RO" => 3)
         ok, reason = eligibility_verdict(zones, short_ro, res_req, Set(["GR", "BG"]), 500;
-                                         load_fill_zones=Set(["RO"]))
+                                         load_carry_zones=Set(["RO"]))
         @test ok
-        @test occursin("model-filled", reason)
+        @test occursin("load carried: RO", reason)
 
-        # a short zone that is NOT in the fill set still blocks (no silent fallback)
+        # a short zone that is NOT carried (nothing to carry) still blocks
         ok, reason = eligibility_verdict(zones, short_ro, res_req, Set(["GR", "BG"]), 500;
-                                         load_fill_zones=Set(["BG"]))
+                                         load_carry_zones=Set(["BG"]))
         @test !ok
         @test occursin("RO", reason)
-        @test occursin("model-fillable", reason)
+        @test occursin("no earlier day to carry", reason)
+        @test !occursin("fillable", reason)
 
-        # empty fill set (default) is byte-identical to the pre-fill gate
+        # empty carry set (default) is byte-identical to the plain gate
         ok1, r1 = eligibility_verdict(zones, full_load, res_req, Set(["GR", "BG"]), 500)
         ok2, r2 = eligibility_verdict(zones, full_load, res_req, Set(["GR", "BG"]), 500;
-                                      load_fill_zones=Set{String}())
+                                      load_carry_zones=Set{String}(), res_carry_zones=Set{String}())
         @test ok1 == ok2 == true
         @test r1 == r2
 
-        # RES FILL: a required zone MISSING its wind/solar that IS model-fillable
-        # no longer blocks the day (BG required, present only GR, but BG res-filled)
+        # a required zone MISSING its wind/solar that carries no longer blocks the day
         ok, reason = eligibility_verdict(zones, full_load, res_req, Set(["GR"]), 500;
-                                         res_fill_zones=Set(["BG"]))
+                                         res_carry_zones=Set(["BG"]))
         @test ok
-        @test occursin("RES model-filled", reason)
+        @test occursin("wind/solar carried: BG", reason)
 
-        # a required-missing RES zone NOT in the res-fill set still blocks
+        # a required-missing RES zone NOT carried still blocks
         ok, reason = eligibility_verdict(zones, full_load, res_req, Set(["GR"]), 500;
-                                         res_fill_zones=Set(["RO"]))  # RO not required
+                                         res_carry_zones=Set(["RO"]))  # RO not required
         @test !ok
         @test occursin("BG", reason)
         @test occursin("wind/solar", reason)
 
-        # both fills compose: short-load RO + RES-missing BG, both fillable → eligible
+        # both compose: short-load RO + RES-missing BG, both carried → eligible
         ok, reason = eligibility_verdict(zones, short_ro, res_req, Set(["GR"]), 500;
-                                         load_fill_zones=Set(["RO"]),
-                                         res_fill_zones=Set(["BG"]))
+                                         load_carry_zones=Set(["RO"]), res_carry_zones=Set(["BG"]))
         @test ok
-        @test occursin("load model-filled", reason)
-        @test occursin("RES model-filled", reason)
+        @test occursin("load carried: RO", reason) && occursin("wind/solar carried: BG", reason)
 
-        # empty res-fill set (default) is byte-identical to the pre-fill gate
-        okr1, rr1 = eligibility_verdict(zones, full_load, res_req, Set(["GR", "BG"]), 500)
-        okr2, rr2 = eligibility_verdict(zones, full_load, res_req, Set(["GR", "BG"]), 500;
-                                        res_fill_zones=Set{String}())
-        @test okr1 == okr2 == true
-        @test rr1 == rr2
+        # a carried day still needs ATC (the network gate never degrades)
+        ok, reason = eligibility_verdict(zones, short_ro, res_req, Set(["GR", "BG"]), 0;
+                                         load_carry_zones=Set(["RO"]))
+        @test !ok && occursin("ATC", reason)
+
+        # weather track: load is model-covered, so the load gate is off (min_load_hours=0)
+        ok, _ = eligibility_verdict(zones, Dict{String,Int}(), Set{String}(), Set{String}(), 500;
+                                    min_load_hours=0)
+        @test ok
     end
 
     @testset "slot_prices" begin

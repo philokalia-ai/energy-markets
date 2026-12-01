@@ -33,22 +33,32 @@
 # - A zone-day is only written when the stitched window is COMPLETE (exactly
 #   the expected 24 hours — 23/25 on DST-transition days); missing hours are
 #   logged and the zone-day is skipped. Never publish a partial market day.
-# - The eligibility gate never degrades: if ANY footprint zone is missing its
-#   day-ahead load forecast (≥20 hourly rows in the window), or a zone that had
-#   a wind/solar forecast on the last realized day is missing one, or the
-#   window has no offered ATC rows, the day is skipped loudly (verdict + reason
-#   logged per day).
+# - The eligibility gate: a footprint zone is short when its day-ahead load
+#   forecast has <20 hourly rows in the window, or when it had a wind/solar
+#   forecast in the last RES_BASELINE_DAYS realized days and has none now. On the entsoe track's
+#   lead-1 day a short zone CARRIES its last known value (see CARRY below) and
+#   the day is forecast as 'entsoe+carry'; a short zone with nothing to carry,
+#   a short zone on any other lead, or a window with no offered ATC rows skips
+#   the day loudly (verdict + reason logged per day).
 #
 # INPUT TRACKS (INPUT_MODE):
 # - 'entsoe' (default, the REFERENCE track): ENTSO-E D-1 load + wind/solar
 #   forecasts, exactly as before. Freezes in the evening — before delivery,
-#   but after the 12:00 CET auction. PURE by default: the opportunistic
-#   eligibility fills (LOAD_FILL/RES_FILL) are RETIRED as defaults — which
-#   slices they filled depended on ETL arrival timing at run moment, so two
-#   runs minutes apart could differ in provenance composition. A short zone
-#   now honestly skips the day (a later scheduled attempt retries); rows are
-#   stamped plain 'entsoe', never '+loadfill/+resfill' unless the fills are
-#   explicitly re-enabled for an experiment.
+#   but after the 12:00 CET auction. Rows are stamped plain 'entsoe' when every
+#   zone's D-1 load + wind/solar is published.
+#   CARRY (owner decision 2026-12-01, "carry the last known value if no data is
+#   present" — the only missing-input path; the model fills LOAD_FILL/RES_FILL
+#   are deleted): on the lead-1 day, a zone whose D-1 load or wind/solar
+#   forecast is missing/short takes, per UTC day, the most recent earlier UTC
+#   day (≤ CARRY_MAX_BACK_DAYS) where that feed is complete, slot for slot by
+#   UTC time of day (Euphemia.CarriedSeries: resolution-aware, per production
+#   type, only in the slots the TSO did not publish). The slice is stamped
+#   'entsoe+carry' and is PROVISIONAL: every later run recomputes the day — with
+#   the real feed it writes the plain 'entsoe' slice and its transfer deletes the
+#   carry slice; still short, it rewrites the carry slice whole. A carry is never
+#   written over a plain slice. ceres' retry loop counts only the plain slice as
+#   lead-1 present (bin/forecast_presence.jl), so it keeps retrying for the real
+#   feed until its deadline; the last carry slice stands if the feed never comes.
 # - 'weather' (the EX-ANTE track): ALL model inputs, uniformly — wind/solar
 #   predicted from RAW open-meteo weather via bin/weather_res.jl AND load
 #   predicted from the committed load models (bin/weather_load.jl) for EVERY
@@ -118,25 +128,31 @@ const MIN_LEAD_DAYS = parse(Int, get(ENV, "MIN_LEAD_DAYS", "1"))
 const REQUIRE_JAO = lowercase(get(ENV, "EUPHEMIA_REQUIRE_JAO", "false")) == "true"
 const FORCE_RERUN = lowercase(get(ENV, "FORCE_RERUN", "false")) == "true"
 const SKIP_CLEAR = lowercase(get(ENV, "SKIP_CLEAR", "false")) == "true"
-# Per-zone eligibility fill on the entsoe track: when a zone's ENTSO-E 6.1.B
-# day-ahead load is missing/short for the window, predict its hourly load with
-# the committed model (bin/weather_load.jl + bin/load_models_v1.json) so the day
-# stays eligible. RETIRED as a default (July 2026): whether a slice got filled
-# depended on ETL arrival timing at run moment, so the reference track's
-# provenance composition was run-time-dependent. Default OFF — a short load zone
-# skips the whole day (honest absence; a later scheduled attempt retries).
-# LOAD_FILL=true re-enables it for experiments (rows then carry the
-# '+loadfill' provenance suffix as before). The weather track does NOT use this
-# flag — model load is that track's core input, always on, for every zone.
-const LOAD_FILL = lowercase(get(ENV, "LOAD_FILL", "false")) == "true"
-# RES twin of LOAD_FILL, same retirement: default OFF; RES_FILL=true re-enables
-# ('+resfill' suffix). Inert on the weather track (all RES from weather there).
-const RES_FILL = lowercase(get(ENV, "RES_FILL", "false")) == "true"
-# Inter-zone throttle for the per-zone open-meteo fetches (load fill, RES fill,
-# weather track). On the entsoe track a run fires up to 39 load-fill + 39 RES-fill
-# fetches back-to-back against the PUBLIC open-meteo API, which then returns 429
-# (Too Many Requests) mid-burst — that is exactly what refused FI/PT on 2026-07-26
-# and made the day INELIGIBLE. Spacing the calls keeps the rate under the API's
+# CARRY lookback: the furthest a missing D-1 feed is carried from (UTC days before
+# the day it fills). The run-local fill keeps 31 days of both feeds
+# (src/db/fill_manifest.jl FILL_SPECS back=31, from the run day − 1), so every
+# source day inside this window is in the inputs DuckDB.
+const CARRY_MAX_BACK_DAYS = 28
+
+# PROVISIONAL slices (generic; carry is the first reason): a live slice computed on inputs known to be
+# incomplete is stamped `<mode>+<reason>[+<reason>…]` (e.g. 'entsoe+carry'). It is never frozen: every later
+# write of the (market_date, lead) replaces it, a plain `<mode>` write supersedes it, and the dispatcher's
+# presence counts only the plain slice (bin/forecast_presence.jl), so it keeps retrying for complete inputs.
+# Its provenance is a list of records, each with a "reason" (for carry: zone, feed, utc_day, from). A new
+# trigger (e.g. a degraded network) adds a reason here and its records — no second mechanism.
+const PROVISIONAL_REASONS = ("carry",)
+"The provisional mode of `base` for `reasons` ('entsoe' + [\"carry\"] → 'entsoe+carry')."
+provisional_mode(base::AbstractString, reasons) = base * join("+" .* sort(unique(String.(reasons))))
+"`(base, reasons)` of an input mode: 'entsoe+carry' → (\"entsoe\", [\"carry\"]); a plain mode has no reasons."
+function split_mode(mode::AbstractString)
+    parts = split(mode, "+")
+    return String(parts[1]), String.(parts[2:end])
+end
+is_provisional(mode::AbstractString) = !isempty(last(split_mode(mode)))
+# Inter-zone throttle for the per-zone open-meteo fetches (weather track). A run
+# fires up to 39 load + 39 RES fetches back-to-back; against the PUBLIC open-meteo
+# API that returns 429 (Too Many Requests) mid-burst — that is exactly what
+# refused FI/PT on 2026-07-26 and made the day INELIGIBLE. Spacing the calls keeps the rate under the API's
 # per-minute window; the 429-aware retry in weather_res/weather_load is the
 # backstop. Set 0 to disable (e.g. against a self-hosted instance).
 const OPENMETEO_ZONE_THROTTLE_S = parse(Float64, get(ENV, "EUPHEMIA_OPENMETEO_ZONE_THROTTLE", "0.6"))
@@ -198,6 +214,27 @@ function load_forecast_hours(t0::DateTime, t1::DateTime, zones::Vector{String})
         GROUP BY 1
     """, [t0, t1, zones])
     return Dict{String,Int}(String(r.z) => Int(r.nh) for r in eachrow(df))
+end
+
+# The RES baseline looks back a week, not one day: on 2026-11-21 the Italian wind/solar was
+# missing on the delivery day AND on the baseline day (2026-11-20, one hour of 24), so a
+# one-day baseline did not require it and the day would have cleared Italy at ZERO wind/solar.
+# A zone that stops publishing for good drops out after a week, as it used to after a day.
+const RES_BASELINE_DAYS = 7
+
+"""
+    res_baseline_zones(latest_actual) -> Set{String}
+
+Zones REQUIRED to have a wind/solar forecast for a candidate day: those with one (≥20 hours
+of a market window) on any of the `RES_BASELINE_DAYS` realized market days ending at
+`latest_actual`.
+"""
+function res_baseline_zones(latest_actual::Date)
+    out = Set{String}()
+    for d in (latest_actual - Day(RES_BASELINE_DAYS - 1)):Day(1):latest_actual
+        union!(out, res_forecast_zones(athens_market_day_window(d)..., ZONES))
+    end
+    return out
 end
 
 """
@@ -360,6 +397,12 @@ stitched and completeness-checked per zone (every zone here has exactly the
 expected market-day hours). The realized guard is re-checked immediately
 before the write (the horizon may have advanced during a long solve), and the
 HOUR-LEVEL guard refuses any row at or before `prediction_made`.
+
+PROVISIONAL (live only; see `PROVISIONAL_REASONS`): every live write deletes the
+(market_date, lead) slice's provisional twins (`<base>+…`, any code_version) — a later
+provisional write replaces the earlier one WHOLE, a plain write supersedes it. A
+provisional `input_mode` needs its `provisional` records (each with a "reason" among the
+mode's suffixes), kept in the transfer op as provenance.
 """
 function write_forecast!(market_date::Date, lead_days::Int, prediction_made::DateTime,
                          zone_hourly::Dict{String,Dict{DateTime,Float64}},
@@ -367,7 +410,16 @@ function write_forecast!(market_date::Date, lead_days::Int, prediction_made::Dat
                          is_retro::Bool=false,
                          reset_tag::Union{Nothing,String}=nothing,
                          retro_of_utc::Union{Nothing,DateTime}=nothing,
-                         alongside::Bool=false)
+                         alongside::Bool=false,
+                         provisional::Vector{Dict{String,Any}}=Dict{String,Any}[])
+    base, reasons = split_mode(input_mode)
+    if !isempty(reasons)
+        is_retro && throw(ArgumentError("a provisional '$input_mode' slice is live only"))
+        all(in(PROVISIONAL_REASONS), reasons) ||
+            throw(ArgumentError("'$input_mode': unknown provisional reason (known: $(join(PROVISIONAL_REASONS, ", ")))"))
+        Set(String(r["reason"]) for r in provisional) == Set(reasons) ||
+            throw(ArgumentError("a provisional '$input_mode' slice needs records for exactly its reasons $(reasons)"))
+    end
     # ALONGSIDE (#431 R1): a retro campaign ADDED next to the live record under its
     # own code_version + reset_tag. Hard guards: retro only, a tag is required, and
     # supersede is impossible (retro_write_plan throws if both are requested).
@@ -408,7 +460,7 @@ function write_forecast!(market_date::Date, lead_days::Int, prediction_made::Dat
     Euphemia.results_to_duckdb() &&
         return write_forecast_duckdb!(market_date, lead_days, prediction_made, zone_hourly, input_mode;
                                       is_retro=is_retro, reset_tag=reset_tag, retro_of_utc=retro_of_utc,
-                                      alongside=alongside, supersede=supersede)
+                                      alongside=alongside, supersede=supersede, provisional=provisional)
     n_inserted = 0
     Euphemia.withdb() do cnx
         # The write path (:insert / :refuse / :supersede) is decided by the pure
@@ -490,12 +542,17 @@ function write_forecast!(market_date::Date, lead_days::Int, prediction_made::Dat
             else
                 # :insert (LIVE write) — cv-agnostic clear of the live slice,
                 # scoped to the zones being written so a partial-slice top-up
-                # never destroys the frozen zones' vintage.
+                # never destroys the frozen zones' vintage; the provisional twins
+                # (`<base>+…`, incl. this slice when it is provisional) go whole.
                 LibPQ.execute(cnx, """
                     DELETE FROM simulations.forecast_prices
                     WHERE market_date = \$1 AND lead_days = \$2 AND input_mode = \$3
                       AND is_retro = false AND bidding_zone = ANY(\$4)
                 """, [market_date, lead_days, input_mode, collect(keys(zone_hourly))])
+                LibPQ.execute(cnx, """
+                    DELETE FROM simulations.forecast_prices
+                    WHERE market_date = \$1 AND lead_days = \$2 AND input_mode LIKE \$3 AND is_retro = false
+                """, [market_date, lead_days, base * "+%"])
             end
             # One multi-row INSERT per zone (96 slots at quarter resolution: one statement, not 96).
             for (zone, hourly) in zone_hourly
@@ -540,8 +597,10 @@ replays the op against Postgres, re-deciding the plan there and refusing it if P
 """
 function write_forecast_duckdb!(market_date::Date, lead_days::Int, prediction_made::DateTime,
                                 zone_hourly::Dict{String,Dict{DateTime,Float64}}, input_mode::String;
-                                is_retro::Bool, reset_tag, retro_of_utc, alongside::Bool, supersede::Bool)
+                                is_retro::Bool, reset_tag, retro_of_utc, alongside::Bool, supersede::Bool,
+                                provisional::Vector{Dict{String,Any}}=Dict{String,Any}[])
     R = "results_db.simulations"
+    base = first(split_mode(input_mode))
     zones = sort!(collect(keys(zone_hourly)))
     slice = "market_date = \$1 AND lead_days = \$2 AND input_mode = \$3"
     key = Any[market_date, lead_days, input_mode]
@@ -563,7 +622,10 @@ function write_forecast_duckdb!(market_date::Date, lead_days::Int, prediction_ma
             "retro_of_utc" => retro_of_utc === nothing ? nothing : string(retro_of_utc),
             "prediction_made_utc" => string(prediction_made), "alongside" => alongside,
             "supersede" => supersede, "plan" => string(plan), "n_live" => n_live,
-            "code_version" => CV, "clearing_mode" => CLEARING_MODE))
+            "code_version" => CV, "clearing_mode" => CLEARING_MODE,
+            # provisional slices (live): every live write drops the slice's provisional twins `<base>+…`
+            "drop_provisional_of" => is_retro ? nothing : base,
+            "provisional" => provisional))
         x(sql, args=Any[]) = Euphemia._results_exec(sql, vcat(key, args))
         if plan == :alongside
             x("DELETE FROM $R.forecast_prices WHERE $slice AND is_retro = true AND reset_tag = \$4 " *
@@ -580,6 +642,9 @@ function write_forecast_duckdb!(market_date::Date, lead_days::Int, prediction_ma
         else
             x("DELETE FROM $R.forecast_prices WHERE $slice AND is_retro = false " *
               "AND bidding_zone IN (SELECT unnest(\$4))", Any[zones])
+            Euphemia._results_exec("DELETE FROM $R.forecast_prices WHERE market_date = \$1 AND lead_days = \$2 " *
+                                   "AND input_mode LIKE \$3 AND is_retro = false",
+                                   Any[market_date, lead_days, base * "+%"])
         end
         rows = DataFrame(market_date=Date[], date_time_utc=DateTime[], bidding_zone=String[],
                          price_eur_mwh=Float64[], prediction_made_utc=DateTime[], lead_days=Int[],
@@ -734,15 +799,9 @@ function res_covered_for_day(day::Date,
 end
 
 # ---------------------------------------------------------------------------
-# Per-zone eligibility LOAD FILL (bin/weather_load.jl).
-#
-# When a zone's ENTSO-E day-ahead load is missing/short for a candidate market
-# day, predict its hourly load from the committed model so the day stays
-# eligible. The prediction covers the whole candidate UTC span; the
-# `load_fill` book hook (src/merit_order/book_build.jl) MERGES it into each
-# zone's load, filling ONLY the hours the TSO did not publish — a present TSO
-# hour is never overridden. Zones with a full TSO forecast are never predicted,
-# so their books are byte-identical to a no-fill run.
+# Model load (bin/weather_load.jl) — the WEATHER track's load input for every
+# zone. The `load_fill` book hook (src/merit_order/book_build.jl) merges it into
+# the slots the TSO did not publish and `load_modifier` overrides the rest.
 # ---------------------------------------------------------------------------
 
 """
@@ -824,92 +883,6 @@ function make_load_fill_fn(fill_pred::Dict{String,Dict{DateTime,Float64}})
     end
 end
 
-"""
-Zones short (< `min_hours` TSO load hours) on this market day's window that the
-fill CAN cover (`fill_pred` has the zone and it spans every expected window
-hour). These are exactly the zones exempted in the eligibility gate and merged
-in the clear; a short zone the model cannot cover is NOT returned (day stays
-ineligible).
-"""
-function fillable_for_day(day::Date, load_hours::Dict{String,Int},
-                          fill_pred::Dict{String,Dict{DateTime,Float64}};
-                          min_hours::Int=20)
-    expected = expected_market_day_hours(day)
-    out = Set{String}()
-    for zone in ZONES
-        get(load_hours, zone, 0) < min_hours || continue
-        zp = get(fill_pred, zone, nothing)
-        zp === nothing && continue
-        all(h -> haskey(zp, h), expected) && push!(out, zone)
-    end
-    return out
-end
-
-# ---------------------------------------------------------------------------
-# Per-zone RES eligibility fill (bin/weather_res.jl) — the twin of load fill.
-#
-# When a zone's ENTSO-E 14.1.D wind/solar forecast is missing/short, predict its
-# hourly wind+solar MW from the committed weather→RES pack. The `res_fill` book
-# hook MERGES it into the zone's renewable forecast, filling ONLY the hours the
-# TSO did not publish (present TSO RES never overridden). A zone absent from the
-# RES pack cannot be filled (day stays ineligible); a pack zone lacking a
-# wind/solar sub-model predicts that component as 0 (physically negligible — fine
-# per the pack design). Inert on the weather track (no RES gate there).
-# ---------------------------------------------------------------------------
-
-"""
-Predict hourly wind+solar (MW) for each `zones_to_fill` zone over UTC days
-`first_utc`..`last_utc` from the weather→RES `pack` (bin/weather_res.jl). Returns
-`zone => (hour::DateTime → MW)`; a zone is omitted if it has no pack entry or no
-weather could be fetched (the caller then keeps that zone's day INELIGIBLE — no
-silent fallback). Mirrors `build_load_fills`.
-"""
-function build_res_fills(pack, zones_to_fill::Vector{String},
-                         first_utc::Date, last_utc::Date,
-                         candidates::AbstractSet{Date};
-                         asof::Date=Date(now(UTC)),
-                         fixed_lag::Union{Nothing,Int}=nothing)
-    res_pred = Dict{String,Dict{DateTime,Float64}}()
-    isempty(zones_to_fill) && return res_pred
-    groups = vintage_groups(first_utc, last_utc, candidates; asof, fixed_lag)
-    for zone in zones_to_fill
-        zm = get(pack["zones"], zone, nothing)
-        if zm === nothing
-            println("  ⚠️ res-fill: $zone has no model in the RES pack — cannot fill (day stays ineligible)")
-            continue
-        end
-        cells = [(Float64(c[1]), Float64(c[2])) for c in zm["cells"]]
-        pred = Dict{DateTime,Float64}()
-        ok = true
-        for (gdates, lag) in groups
-            OPENMETEO_ZONE_THROTTLE_S > 0 && sleep(OPENMETEO_ZONE_THROTTLE_S)  # spread calls → avoid 429
-            weather = try
-                fetch_weather(cells, gdates; vintage_lag=lag)
-            catch e
-                e isa InterruptException && rethrow()
-                println("  ⚠️ res-fill: $zone weather fetch failed ($(sprint(showerror, e))) — cannot fill")
-                ok = false
-                break
-            end
-            ghours = collect(DateTime(first(gdates)):Hour(1):DateTime(last(gdates)) + Hour(23))
-            merge!(pred, predict_res(pack, zone, ghours, weather))
-        end
-        ok || continue
-        if isempty(pred)
-            println("  ⚠️ res-fill: $zone produced no hours (weather gaps) — cannot fill")
-            continue
-        end
-        nspan = 24 * (Dates.value(last_utc - first_utc) + 1)
-        length(pred) < nspan &&
-            println("  ⚠️ res-fill: $zone covers $(length(pred))/$(nspan) span hours " *
-                    "(weather gaps) — short market days stay ineligible")
-        res_pred[zone] = pred
-        println("  🩹 res-fill: $zone model wind+solar ready ($(length(pred))h over " *
-                "$(first_utc)..$(last_utc))")
-    end
-    return res_pred
-end
-
 "Book hook `res_fill(zone, utc_day)` over a precomputed `res_pred`. Twin of `make_load_fill_fn`."
 make_res_fill_fn(res_pred::Dict{String,Dict{DateTime,Float64}}) = make_load_fill_fn(res_pred)
 
@@ -947,24 +920,142 @@ function make_typed_res_fill_fn(res_pred::Dict{String,Dict{DateTime,Float64}},
     end
 end
 
+# ---------------------------------------------------------------------------
+# CARRY of the last known value (entsoe track, lead-1 day) — see the header.
+# A short zone's missing D-1 feed is replaced, per UTC day of the market day's
+# window, by the most recent earlier UTC day where that feed is complete, read
+# through the same readers the book uses (get_loads /
+# get_generation_forecast_for_wind_and_solar) and merged by the book into the
+# slots the TSO did not publish (Euphemia.CarriedSeries).
+# ---------------------------------------------------------------------------
+
+"(table, value column) of a carried feed: \"load\" or \"wind/solar\"."
+carry_feed_sql(feed::AbstractString) =
+    feed == "load" ? ("entsoe.day_ahead_total_load_forecast", "total_load_mw") :
+    feed == "wind/solar" ? ("entsoe.generation_forecasts_for_wind_and_solar", "day_ahead_generation_forecast_mw") :
+    throw(ArgumentError("unknown carry feed '$feed'"))
+
 """
-Zones REQUIRED to have a wind/solar forecast (had one on the last realized day)
-but MISSING it this market day, that the RES model CAN cover (`res_pred` has the
-zone spanning every expected window hour). Exactly the zones exempted in the RES
-eligibility gate and merged in the clear; a zone the model cannot cover is NOT
-returned (day stays ineligible). Twin of `fillable_for_day`.
+    feed_complete_days(feed, zones, first_day, last_day) -> Dict{String,Set{Date}}
+
+Per zone, the UTC days in `first_day..last_day` on which `feed` has a published value
+in all 24 hours — the days a carry may take its values from.
 """
-function res_fillable_for_day(day::Date, res_required::AbstractSet{String},
-                              res_present::AbstractSet{String},
-                              res_pred::Dict{String,Dict{DateTime,Float64}})
-    expected = expected_market_day_hours(day)
-    out = Set{String}()
-    for zone in setdiff(res_required, res_present)
-        zp = get(res_pred, zone, nothing)
-        zp === nothing && continue
-        all(h -> haskey(zp, h), expected) && push!(out, zone)
+function feed_complete_days(feed::AbstractString, zones::Vector{String}, first_day::Date, last_day::Date)
+    tbl, col = carry_feed_sql(feed)
+    df = Euphemia.sql2df_with_retry("""
+        SELECT DISTINCT area_map_code AS z, date_trunc('hour', date_time_utc) AS h
+        FROM $tbl
+        WHERE date_time_utc >= (\$1::timestamp AT TIME ZONE 'UTC')
+          AND date_time_utc < (\$2::timestamp AT TIME ZONE 'UTC')
+          AND area_map_code = ANY(\$3)
+          AND area_type_code IN ('BZN', 'BZN/CTA', 'BZN/CTY', 'BZN/CTA/CTY')
+          AND $col IS NOT NULL
+    """, [DateTime(first_day), DateTime(last_day + Day(1)), zones])
+    hours = Dict{Tuple{String,Date},Int}()
+    for r in eachrow(df)
+        k = (String(r.z), Date(DateTime(r.h)))
+        hours[k] = get(hours, k, 0) + 1
+    end
+    out = Dict{String,Set{Date}}(z => Set{Date}() for z in zones)
+    for ((z, d), n) in hours
+        n >= 24 && push!(out[z], d)
     end
     return out
+end
+
+"The most recent UTC day before `u`, at most `max_back` days back, in `complete`; `nothing` if none."
+function carry_source(complete::AbstractSet{Date}, u::Date; max_back::Int=CARRY_MAX_BACK_DAYS)
+    for k in 1:max_back
+        (u - Day(k)) in complete && return u - Day(k)
+    end
+    return nothing
+end
+
+"""
+    carry_plan(day, short, complete) -> (carries, uncarried)
+
+Pure. `short`: the (zone, feed) pairs short on market day `day`'s window; `complete`:
+feed → zone → complete UTC days. Each short pair carries on each UTC day of the window
+(`day − 1`, `day`) that is not itself complete, from `carry_source` of that UTC day.
+`carries`: `(zone, feed, utc_day, from)` per carried UTC day; `uncarried`: the pairs with
+a UTC day that has no source within `CARRY_MAX_BACK_DAYS` (the day stays ineligible).
+"""
+function carry_plan(day::Date, short::Vector{Tuple{String,String}},
+                    complete::Dict{String,Dict{String,Set{Date}}})
+    carries = NamedTuple{(:zone, :feed, :utc_day, :from),Tuple{String,String,Date,Date}}[]
+    uncarried = Tuple{String,String}[]
+    for (zone, feed) in short
+        comp = get(get(complete, feed, Dict{String,Set{Date}}()), zone, Set{Date}())
+        mine = similar(carries, 0)
+        ok = true
+        for u in (day - Day(1), day)
+            u in comp && continue
+            src = carry_source(comp, u)
+            src === nothing && (ok = false; break)
+            push!(mine, (zone=zone, feed=feed, utc_day=u, from=src))
+        end
+        ok ? append!(carries, mine) : push!(uncarried, (zone, feed))
+    end
+    return carries, uncarried
+end
+
+"The carried series of `zone`'s `feed` from UTC day `from`, as the readers return that day."
+function carried_series(zone::String, feed::String, from::Date)
+    res_min = Dict{String,Int}(); values = Dict{String,Dict{Time,Float64}}()
+    add!(key, ts, code, v) = begin
+        res_min[key] = Euphemia.parse_resolution_to_minutes(String(code))
+        get!(values, key, Dict{Time,Float64}())[Time(DateTime(ts, dateformat"yyyymmdd-HHMM"))] = v
+    end
+    if feed == "load"
+        for l in Euphemia.get_loads(zone, from)
+            add!("", l.timeslot, l.resolution_code, l.value)
+        end
+    else
+        for r in Euphemia.get_generation_forecast_for_wind_and_solar(zone, from)
+            add!(r.production_type, r.date_time, r.resolution_code, r.aggregated_generation_forecast)
+        end
+    end
+    return Euphemia.CarriedSeries(from, res_min, values)
+end
+
+"""
+    carry_inputs(carries) -> (scenario, records)
+
+The per-zone book hooks for `carries` (each returns the zone's `CarriedSeries` for a
+carried (feed, UTC day), `nothing` otherwise) and one provenance record per carry
+(reason "carry", zone, feed, utc_day, from) — the slice's `provisional` provenance for the
+log, the transfer op and presence.json. Also
+installs the carried load as the :v3 analogue thermometer of each carried (zone, UTC
+day), so that reader sees the same load as the book.
+"""
+function carry_inputs(carries)
+    hooks = Dict{String,Dict{Tuple{String,Date},Euphemia.CarriedSeries}}()
+    records = Dict{String,Any}[]
+    Euphemia.MeritOrderBook.clear_thermometer_overrides!()
+    for c in carries
+        cs = carried_series(c.zone, c.feed, c.from)
+        get!(hooks, c.zone, Dict{Tuple{String,Date},Euphemia.CarriedSeries}())[(c.feed, c.utc_day)] = cs
+        push!(records, Dict{String,Any}("reason" => "carry", "zone" => c.zone, "feed" => c.feed,
+                                        "utc_day" => string(c.utc_day), "from" => string(c.from)))
+        println("  🧳 carry: $(c.zone) $(c.feed) UTC $(c.utc_day) ← last known $(c.from) " *
+                "($(sum(length, values(cs.values); init=0)) source slot(s))")
+        if c.feed == "load"
+            loads = Euphemia.get_loads(c.zone, c.utc_day)
+            Euphemia.MeritOrderBook._merge_load_carry!(loads, cs, c.zone, c.utc_day)
+            hv = [Float64[] for _ in 1:24]
+            for l in loads
+                push!(hv[Dates.hour(DateTime(l.timeslot, dateformat"yyyymmdd-HHMM")) + 1], l.value)
+            end
+            all(!isempty, hv) &&
+                Euphemia.MeritOrderBook.set_thermometer_load!(c.zone, c.utc_day, [sum(v) / length(v) for v in hv])
+        end
+    end
+    scenario = Dict{String,Euphemia.ZoneScenario}(
+        zone => Euphemia.ZoneScenario(load_fill=(z, d) -> get(m, ("load", d), nothing),
+                                      res_fill=(z, d) -> get(m, ("wind/solar", d), nothing))
+        for (zone, m) in hooks)
+    return scenario, records
 end
 
 """
@@ -1085,7 +1176,7 @@ function main()
             (INPUT_MODE == "weather" ?
              "(EX-ANTE track: RES from raw weather + UNIFORM model load, all zones)" :
              "(reference track: pure ENTSO-E D-1 load + wind/solar forecasts)"))
-    println("  force_rerun=$FORCE_RERUN  skip_clear=$SKIP_CLEAR  load_fill=$LOAD_FILL  res_fill=$RES_FILL")
+    println("  force_rerun=$FORCE_RERUN  skip_clear=$SKIP_CLEAR  carry lookback=$(CARRY_MAX_BACK_DAYS)d (entsoe lead 1)")
     println("  delivery day = Europe/Athens market day (two UTC-day solves, stitched)")
     ZONES != FORECAST_FOOTPRINT &&
         println("  ⚠️ ZONES override active ($(join(ZONES, ","))) — testing footprint, not the 39-zone product")
@@ -1147,8 +1238,8 @@ function main()
         return
     end
 
-    # RES coverage baseline: zones that had a wind/solar forecast on the most
-    # recent fully-realized day's market window must also have one on any
+    # RES coverage baseline: zones that had a wind/solar forecast in the last
+    # RES_BASELINE_DAYS realized market days must also have one (or carry it) on any
     # predicted day's window. WEATHER MODE: the ENTSO-E RES requirement is
     # REMOVED (weather is always available; RES comes from bin/weather_res.jl)
     # — the LOAD and ATC gates stay exactly as-is.
@@ -1156,9 +1247,9 @@ function main()
         res_required = Set{String}()
         println("RES baseline: not required (input_mode=weather — RES predicted from raw weather)")
     else
-        b0, b1 = athens_market_day_window(latest_actual)
-        res_required = res_forecast_zones(b0, b1, ZONES)
-        println("RES baseline (Athens day $latest_actual): $(length(res_required))/$(length(ZONES)) zones with wind/solar forecast")
+        res_required = res_baseline_zones(latest_actual)
+        println("RES baseline (Athens days $(latest_actual - Day(RES_BASELINE_DAYS - 1))..$latest_actual): " *
+                "$(length(res_required))/$(length(ZONES)) zones with wind/solar forecast")
     end
 
     # Per-day TSO load-hours and RES-present sets, computed once and reused by the
@@ -1181,9 +1272,8 @@ function main()
     # WEATHER track: model load is the track's CORE input — predicted ONCE for
     # ALL zones over the whole UTC span (uniform composition, independent of
     # which TSOs published early). A zone the model cannot cover keeps its day
-    # ineligible (no silent TSO mixing).
-    # ENTSOE track: the retired opportunistic fill — only when LOAD_FILL=true,
-    # and only for TSO-short zones (rows then carry the '+loadfill' suffix).
+    # ineligible (no silent TSO mixing). The entsoe track has no model input: a
+    # short zone carries its last known value instead (per market day, below).
     fill_pred = Dict{String,Dict{DateTime,Float64}}()
     if INPUT_MODE == "weather"
         load_pack = load_load_models()
@@ -1199,64 +1289,7 @@ function main()
                                      asof=vintage_asof)
         println("WEATHER LOAD: model load ready for $(length(fill_pred))/$(length(ZONES)) " *
                 "zone(s) in $(round(time() - t0, digits=1))s")
-    elseif LOAD_FILL
-        load_pack = load_load_models()
-        if load_pack === nothing
-            println("⚠️ LOAD_FILL on but no load pack at $(default_load_models_path()) — " *
-                    "run bin/fit_load_models.jl; falling back to no-fill eligibility this run")
-        else
-            short_union = String[]
-            for (_, lh) in day_load_hours, z in ZONES
-                (get(lh, z, 0) < 20 && !(z in short_union)) && push!(short_union, z)
-            end
-            if isempty(short_union)
-                println("LOAD FILL: no short zones across candidate days — nothing to fill")
-            else
-                println("LOAD FILL: $(length(short_union)) short zone(s) across candidate days " *
-                        "($(join(sort(short_union), ","))) — predicting model load ...")
-                t0 = time()
-                fill_pred = build_load_fills(load_pack, sort(short_union),
-                                             first_candidate - Day(1), last_candidate,
-                                             Set(first_candidate:Day(1):last_candidate);
-                                             asof=vintage_asof)
-                println("LOAD FILL: model load ready for $(length(fill_pred))/$(length(short_union)) " *
-                        "zone(s) in $(round(time() - t0, digits=1))s")
-            end
-        end
-    else
-        println("LOAD FILL: disabled (LOAD_FILL=false) — a short load zone skips the whole day")
     end
-    load_fill_fn = make_load_fill_fn(fill_pred)
-
-    # ── Eligibility RES FILL pre-pass (twin of LOAD FILL) ───────────────────
-    # Zones REQUIRED to have wind/solar (had it on the last realized day) but
-    # MISSING it on ANY candidate day are predicted ONCE from the weather→RES
-    # pack. Only relevant on the entsoe reference track: the weather track has no
-    # RES gate (res_required is empty) and already sources all RES from weather.
-    res_pred = Dict{String,Dict{DateTime,Float64}}()
-    if RES_FILL && !isempty(res_required)
-        res_pack = load_res_models()
-        res_short = String[]
-        for day in first_candidate:Day(1):last_candidate, z in res_required
-            (!(z in day_res_present[day]) && !(z in res_short)) && push!(res_short, z)
-        end
-        if isempty(res_short)
-            println("RES FILL: no RES-missing required zones across candidate days — nothing to fill")
-        else
-            println("RES FILL: $(length(res_short)) RES-missing zone(s) across candidate days " *
-                    "($(join(sort(res_short), ","))) — predicting weather wind+solar ...")
-            t0 = time()
-            res_pred = build_res_fills(res_pack, sort(res_short),
-                                       first_candidate - Day(1), last_candidate,
-                                       Set(first_candidate:Day(1):last_candidate);
-                                       asof=vintage_asof)
-            println("RES FILL: model RES ready for $(length(res_pred))/$(length(res_short)) " *
-                    "zone(s) in $(round(time() - t0, digits=1))s")
-        end
-    elseif !RES_FILL
-        println("RES FILL: disabled (RES_FILL=false) — a RES-missing required zone skips the whole day")
-    end
-    res_fill_fn = make_res_fill_fn(res_pred)
 
     # Weather track: fetch weather + predict per-zone RES ONCE for the whole
     # candidate window (both UTC days of each Athens market day), then thread
@@ -1311,10 +1344,6 @@ function main()
         # the published ENTSO-E D-1 forecast (weather-track-scoped).
         install_thermometer!(fill_pred, first_candidate - Day(1), last_candidate)
         println("Weather RES ready for $(length(preds)) zones in $(round(time() - t0, digits=1))s")
-    elseif (load_fill_fn !== nothing || res_fill_fn !== nothing) && !SKIP_CLEAR
-        scenario = Dict{String,Euphemia.ZoneScenario}(
-            zone => Euphemia.ZoneScenario(load_fill=load_fill_fn, res_fill=res_fill_fn)
-            for zone in ZONES)
     end
 
     # UTC-day clear cache: market days D and D+1 share the UTC-day-D solve.
@@ -1354,6 +1383,10 @@ function main()
         load_hours = day_load_hours[day]
         res_present = day_res_present[day]
         atc_rows = atc_row_count(w0, w1, ZONES)
+        load_carry = Set{String}(); res_carry = Set{String}()   # zones carried on this day (entsoe)
+        carries = NamedTuple{(:zone, :feed, :utc_day, :from),Tuple{String,String,Date,Date}}[]
+        carried_pairs = Set{Tuple{String,String}}()
+        day_scenario = scenario; provisional = Dict{String,Any}[]   # provisional records (carry, …)
         if REQUIRE_JAO
             n_jao = try
                 Int(Euphemia.sql2df_with_retry("""
@@ -1398,39 +1431,55 @@ function main()
                 reason = "weather-track RES prediction cannot cover $(length(res_uncovered)) " *
                          "zone(s): $(join(res_uncovered, ",")) — refusing to clear them at zero wind+solar"
             else
+                # load is model-covered (checked above): only the ATC gate remains
                 eligible, reason = eligibility_verdict(ZONES, load_hours, res_required,
-                                                       res_present, atc_rows;
-                                                       load_fill_zones=Set(ZONES))
+                                                       res_present, atc_rows; min_load_hours=0)
             end
             day_mode = INPUT_MODE
         else
-            fillable = fillable_for_day(day, load_hours, fill_pred)
-            res_fillable = res_fillable_for_day(day, res_required, res_present, res_pred)
+            # CARRY (entsoe track, lead-1 day): zones short on a D-1 feed take its last
+            # known value; the slice is provisional 'entsoe+carry' (see PROVISIONAL_REASONS).
+            short = vcat([(z, "load") for z in ZONES if get(load_hours, z, 0) < 20],
+                         [(z, "wind/solar") for z in sort(collect(setdiff(res_required, res_present)))])
+            if !isempty(short) && lead == 1
+                plain = FORCE_RERUN ? Set{String}() : existing_forecast_zones(day, lead, INPUT_MODE)
+                if !isempty(plain)
+                    println("  a plain '$INPUT_MODE' slice exists ($(length(plain)) zone(s)) — " *
+                            "a provisional slice never replaces it; short: $(join(("$z $f" for (z, f) in short), ", "))")
+                else
+                    complete = Dict{String,Dict{String,Set{Date}}}(
+                        f => feed_complete_days(f, unique([z for (z, g) in short if g == f]),
+                                                day - Day(1 + CARRY_MAX_BACK_DAYS), day)
+                        for f in unique(last.(short)))
+                    carries, uncarried = carry_plan(day, short, complete)
+                    isempty(uncarried) ||
+                        println("  ⚠️ nothing to carry within $(CARRY_MAX_BACK_DAYS) days for: " *
+                                join(("$z $f" for (z, f) in uncarried), ", "))
+                    carried_pairs = setdiff(Set(short), Set(uncarried))
+                    load_carry = Set(z for (z, f) in carried_pairs if f == "load")
+                    res_carry = Set(z for (z, f) in carried_pairs if f == "wind/solar")
+                end
+            end
             eligible, reason = eligibility_verdict(ZONES, load_hours, res_required,
                                                    res_present, atc_rows;
-                                                   load_fill_zones=fillable,
-                                                   res_fill_zones=res_fillable)
-            # Filled days (only when the retired fills are explicitly re-enabled)
-            # are their OWN provenance slice/track: input_mode composes a
-            # "+loadfill"/"+resfill" suffix so bin/score_forecasts.jl keeps them
-            # separate from the pure-ENTSO-E track record (no pollution) and the
-            # no-clobber slice identity never mixes a filled vintage with an
-            # unfilled one. Order fixed (loadfill before resfill) — stable mode.
-            suffixes = String[]
-            isempty(fillable) || push!(suffixes, "loadfill")
-            isempty(res_fillable) || push!(suffixes, "resfill")
-            day_mode = isempty(suffixes) ? INPUT_MODE : INPUT_MODE * "+" * join(suffixes, "+")
-            eligible && !isempty(fillable) &&
-                println("  🩹 load-filled zone(s): $(join(sort(collect(fillable)), ","))")
-            eligible && !isempty(res_fillable) &&
-                println("  🩹 RES-filled zone(s): $(join(sort(collect(res_fillable)), ","))")
-            (eligible && !isempty(suffixes)) && println("  (input_mode=$day_mode)")
+                                                   load_carry_zones=load_carry,
+                                                   res_carry_zones=res_carry)
+            day_mode = isempty(load_carry) && isempty(res_carry) ? INPUT_MODE : provisional_mode(INPUT_MODE, ["carry"])
+            if eligible && day_mode != INPUT_MODE
+                todo = filter(c -> (c.zone, c.feed) in carried_pairs, carries)
+                if SKIP_CLEAR   # the plan only: no hooks, no thermometer
+                    foreach(c -> println("  🧳 carry (plan): $(c.zone) $(c.feed) UTC $(c.utc_day) ← $(c.from)"), todo)
+                else
+                    day_scenario, provisional = carry_inputs(todo)
+                end
+                println("  (input_mode=$day_mode)")
+            end
         end
         println("  VERDICT: $(eligible ? "ELIGIBLE ✅" : "INELIGIBLE ⛔") — $reason")
         eligible || continue
 
         present = Set{String}()
-        if !FORCE_RERUN
+        if !FORCE_RERUN && !is_provisional(day_mode)   # a provisional slice is always recomputed whole
             present = Set{String}(existing_forecast_zones(day, lead, day_mode))
             if issubset(Set(ZONES), present)
                 println("  already predicted: all $(length(ZONES)) zones present for " *
@@ -1460,11 +1509,15 @@ function main()
         asof_ctx = Euphemia.ForecastContext(day, RUN_ISSUED, lead, :fixed_10utc,
                                             "live:$day_mode")
         Euphemia.reset_asof_audit!()
+        # a carried day clears with its own cache: its UTC days are never shared with another day
+        day_cache = isempty(provisional) ? clear_cache :
+                    Dict{Date,Union{Nothing,Dict{String,Dict{DateTime,Float64}}}}()
         prev_hourly, curr_hourly = Euphemia.with_context(asof_ctx) do
-            p = clear_utc_day!(clear_cache, day - Day(1); scenario=scenario)
-            c = p === nothing ? nothing : clear_utc_day!(clear_cache, day; scenario=scenario)
+            p = clear_utc_day!(day_cache, day - Day(1); scenario=day_scenario)
+            c = p === nothing ? nothing : clear_utc_day!(day_cache, day; scenario=day_scenario)
             (p, c)
         end
+        isempty(provisional) || Euphemia.MeritOrderBook.clear_thermometer_overrides!()
         print_asof_audit(day, lead)
         prev_hourly === nothing && (println("  ❌ DAY $day: UTC day $(day - Day(1)) " *
                                             "clear unavailable — no prediction written"); continue)
@@ -1495,7 +1548,7 @@ function main()
             continue
         end
 
-        n = write_forecast!(day, lead, prediction_made, zone_hourly, day_mode)
+        n = write_forecast!(day, lead, prediction_made, zone_hourly, day_mode; provisional=provisional)
         n_predicted += n
         # Books captured during this market day's clears — freeze them next
         # to the vintage (only after the forecast wrote, so a refused write

@@ -18,7 +18,10 @@ let db = DuckDB.DB(RES); con = DBInterface.connect(db); x(s) = DBInterface.execu
     ins(Date(2026, 11, 27), 3, "weather", ["GR"], 2)                        # written, transfer did not commit
     ins(Date(2026, 11, 25), 1, "entsoe", ["GR"], nothing)                   # other track
     ins(Date(2026, 11, 25), 1, "weather", ["HU"], nothing; retro=true)      # retro rows never count
+    ins(Date(2026, 11, 28), 1, "entsoe+carry", ["GR", "RS"], 3)             # a carried lead-1 day (provisional)
     x("INSERT INTO simulations.transfer_ops VALUES (1, 'forecast_slice', '{}', now(), now(), 'ok'), (2, 'forecast_slice', '{}', now(), NULL, NULL)")
+    x("""INSERT INTO simulations.transfer_ops VALUES (3, 'forecast_slice',
+         '{"provisional":[{"reason":"carry","zone":"RS","feed":"load","utc_day":"2026-11-28","from":"2026-11-26"}]}', now(), now(), 'ok')""")
     DBInterface.close!(con); close(db)
 end
 
@@ -39,4 +42,13 @@ run_presence(mode, d1) = read(`$jl --startup-file=no --project=$(dirname(@__DIR_
     @test occursin("MISSING", run_presence("weather", "2026-11-27"))
     out2 = run_presence("entsoe", "2026-11-25")
     @test occursin("PRESENT (24 rows, 1 zones)", out2)
+    @test JSON.parsefile(joinpath(TMP, "p-entsoe-2026-11-25.json"))["lead1"]["provisional"] === nothing
+    # a provisional (carried) lead-1 day is NOT present (the dispatcher keeps retrying) but is reported with reasons
+    out3 = run_presence("entsoe", "2026-11-28")
+    @test occursin("lead-1 2026-11-28 entsoe: MISSING | PROVISIONAL slice entsoe+carry (2 zones; carry RS load 2026-11-28←2026-11-26)", out3)
+    c = JSON.parsefile(joinpath(TMP, "p-entsoe-2026-11-28.json"))["lead1"]
+    @test c["present"] == false && c["provisional"]["zones"] == 2 && c["provisional"]["rows"] == 48
+    @test c["provisional"]["input_mode"] == "entsoe+carry" && c["provisional"]["reasons"] == ["carry"]
+    @test c["provisional"]["records"] == [Dict("reason" => "carry", "zone" => "RS", "feed" => "load",
+                                               "utc_day" => "2026-11-28", "from" => "2026-11-26")]
 end
