@@ -148,15 +148,13 @@ function main(argv)
     absent = [w["table"] for w in windows if w["kind"] == "absent"]
     # Post-fill guard (src/db/fill_manifest.jl `fill_guard_problems`): a required table left empty, or the
     # recent realized feeds missing for many zones (a concurrent ETL reload caught mid-way, 25 Nov 2026),
-    # fails the step BEFORE the run directory is published, so the job's retry re-fills.
-    # EUPHEMIA_DISABLE_FILL_GUARD=1 reports without failing (offline rigs on partial extracts).
+    # fails the step BEFORE the run directory is published, so the job's retry re-fills. Always enforced
+    # (no switch): if a genuine multi-day ENTSO-E outage ever trips it, change the thresholds in code.
     guard = Euphemia.fill_guard_problems(wcon; days=p.days, asof=asof, zones=zones)
     Euphemia.DBInterface.close!(wcon); Euphemia.DuckDB.close(wdb)
     if !isempty(guard)
         foreach(g -> println(stderr, "FILL GUARD: ", g), guard)
-        isempty(get(ENV, "EUPHEMIA_DISABLE_FILL_GUARD", "")) &&
-            error("fill guard: $(length(guard)) problem(s) in the filled inputs; not publishing $out " *
-                  "(EUPHEMIA_DISABLE_FILL_GUARD=1 to report only)")
+        error("fill guard: $(length(guard)) problem(s) in the filled inputs; not publishing $out")
     end
     # Peak resident memory of this process (kB) from the kernel: the runner image has no /usr/bin/time.
     vmhwm = try parse(Int, match(r"VmHWM:\s*(\d+)", read("/proc/self/status", String))[1]) catch; -1 end
