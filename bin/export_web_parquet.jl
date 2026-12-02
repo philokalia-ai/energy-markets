@@ -347,9 +347,9 @@ function export_zone_parquets()
                        resolution=String[], actual_resolution=String[])
         keys_ = unique(collect(zip(Date.(zp.market_date), Int.(zp.lead_days),
                                    String.(zp.mode))))
-        # newest first, then by increasing lead ('entsoe' before 'weather'
-        # within a lead) — same day ordering as the JSON exporter.
-        sort!(keys_; by=k -> (k[1], -k[2], k[3] == "entsoe" ? 1 : 0), rev=true)
+        # newest first, then by increasing lead ('entsoe' — or its provisional day, e.g.
+        # 'entsoe+carry' — before 'weather' within a lead) — same day ordering as the JSON exporter.
+        sort!(keys_; by=k -> (k[1], -k[2], first(split(k[3], "+")) == "entsoe" ? 1 : 0), rev=true)
         for (d, lead, mode) in keys_
             sub = sort(zp[(Date.(zp.market_date) .== d) .& (zp.lead_days .== lead) .&
                           (zp.mode .== mode), :], :t)

@@ -91,7 +91,7 @@ ok(!("setTrack" in T) && !("renderTrackSwitch" in T), "no track switch API any m
 /* ---- bucketing ---- */
 ok(T.trackOfMode("weather") === "predicted" && T.trackOfMode("weather+loadfill") === "predicted",
    "weather* -> the shown track");
-ok(T.trackOfMode("entsoe") === "announced" && T.trackOfMode("entsoe+loadfill+resfill") === "announced",
+ok(T.trackOfMode("entsoe") === "announced" && T.trackOfMode("entsoe+carry") === "announced",
    "entsoe* -> filtered out");
 
 /* ---- a zone carrying both buckets for the same delivery day ---- */

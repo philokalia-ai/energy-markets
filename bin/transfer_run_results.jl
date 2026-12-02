@@ -15,7 +15,8 @@
 #                          (INSERT INTO forecast_prices_pre_reset SELECT …, ROW_COUNT must equal the live count)
 #                          + slice DELETE; then INSERT … SELECT from the stage. An op with delete_scope
 #                          "slice" (horizon_forecast.jl's persistence leads) clears the whole slice instead of
-#                          the written zones, as its LibPQ write did. Every row carries the writer's
+#                          the written zones, as its LibPQ write did; a "drop_provisional_of" BASE (a live
+#                          daily-forecast write) also deletes the slice's provisional twins BASE+… ('entsoe+carry'). Every row carries the writer's
 #                          resolution_code (PT60M / PT15M); the column is added first when Postgres lacks it
 #                          (cv46 D1's catalog-first migration, PLPGSQL_RESOLUTION_COLUMN).
 #        input_corrections INSERT … SELECT … ON CONFLICT DO NOTHING (Postgres' own key, as the emitter did).
@@ -183,6 +184,14 @@ function plpgsql_forecast_slice(op_id, p, st)
     else
         println(b, "  DELETE FROM simulations.forecast_prices WHERE $slice AND is_retro = false " *
                    "AND bidding_zone = ANY($(lit_text_array(zones)));")
+    end
+    # every live daily-forecast write drops the slice's provisional twins `<base>+…` (bin/daily_forecast.jl
+    # PROVISIONAL_REASONS, e.g. 'entsoe+carry'): a later provisional write replaces the earlier one whole, a plain
+    # write supersedes it
+    base = get(p, "drop_provisional_of", nothing)
+    if !is_retro && base !== nothing
+        println(b, "  DELETE FROM simulations.forecast_prices WHERE market_date = $(lit(md)) AND " *
+                   "lead_days = $(lit(lead)) AND input_mode LIKE $(lit(String(base) * "+%")) AND is_retro = false;")
     end
     println(b, "  INSERT INTO simulations.forecast_prices ($FP_COLS) SELECT $FP_COLS FROM $st;")
     return String(take!(b))

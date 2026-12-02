@@ -326,9 +326,10 @@ function export_zone_files()
                 "actual_resolution" => act_res),
                 tsfm_fields(zone, d, hk, ovh, ovd)))
         end
-        # newest first, then by increasing lead ('entsoe' before 'weather' within a lead)
+        # newest first, then by increasing lead ('entsoe' — or its provisional day, e.g. 'entsoe+carry' —
+        # before 'weather' within a lead)
         sort!(days; by=e -> (e["date"], -e["lead_days"],
-                             e["input_mode"] == "entsoe" ? 1 : 0), rev=true)
+                             first(split(e["input_mode"], "+")) == "entsoe" ? 1 : 0), rev=true)
         path = joinpath(zdir, "$zone.json")
         open(path, "w") do io
             json_write(io, Dict("zone" => zone, "market_day_tz" => "Europe/Athens",

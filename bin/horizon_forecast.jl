@@ -89,18 +89,20 @@ cross-version duplicate exists, the slice with the smallest slice-level
 MIN(prediction_made_utc) is used (lowest code_version as tiebreaker).
 """
 function source_rows(P::Date)
+    # The lead-1 entsoe day: the plain 'entsoe' slice, else its provisional one ('entsoe+carry': a
+    # day forecast with a zone's last known D-1 input; bin/daily_forecast.jl PROVISIONAL_REASONS).
+    # A plain write deletes the provisional twins, so at most one exists; the plain one wins if both do.
     df = Euphemia.sql2df_with_retry("""
-        SELECT bidding_zone AS z, (date_time_utc AT TIME ZONE 'UTC') AS t, price_eur_mwh AS p
-        FROM simulations.forecast_prices
-        WHERE market_date = \$1 AND lead_days = 1 AND clearing_mode = \$2
-          AND input_mode = 'entsoe'
-          AND code_version = (
-              SELECT code_version FROM simulations.forecast_prices
-              WHERE market_date = \$1 AND lead_days = 1 AND clearing_mode = \$2
-                AND input_mode = 'entsoe'
-              GROUP BY code_version
-              ORDER BY MIN(prediction_made_utc), code_version
-              LIMIT 1)
+        WITH pick AS (
+            SELECT input_mode AS m, code_version AS cv FROM simulations.forecast_prices
+            WHERE market_date = \$1 AND lead_days = 1 AND clearing_mode = \$2
+              AND (input_mode = 'entsoe' OR input_mode LIKE 'entsoe+%')
+            GROUP BY input_mode, code_version
+            ORDER BY (input_mode <> 'entsoe'), MIN(prediction_made_utc), code_version
+            LIMIT 1)
+        SELECT f.bidding_zone AS z, (f.date_time_utc AT TIME ZONE 'UTC') AS t, f.price_eur_mwh AS p
+        FROM simulations.forecast_prices f JOIN pick ON f.input_mode = pick.m AND f.code_version = pick.cv
+        WHERE f.market_date = \$1 AND f.lead_days = 1 AND f.clearing_mode = \$2
     """, [P, CLEARING_MODE])
     out = Dict{String,Dict{DateTime,Float64}}()
     for r in eachrow(df)
