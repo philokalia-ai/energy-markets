@@ -146,7 +146,18 @@ function main(argv)
     run_row = collect(Euphemia.DBInterface.execute(wcon, "SELECT source_timezone, scanner_timezone FROM _fill.run"))[1]
     source_tz = String(run_row.source_timezone); scanner_tz = String(run_row.scanner_timezone)
     absent = [w["table"] for w in windows if w["kind"] == "absent"]
+    # Post-fill guard (src/db/fill_manifest.jl `fill_guard_problems`): a required table left empty, or the
+    # recent realized feeds missing for many zones (a concurrent ETL reload caught mid-way, 25 Nov 2026),
+    # fails the step BEFORE the run directory is published, so the job's retry re-fills.
+    # EUPHEMIA_DISABLE_FILL_GUARD=1 reports without failing (offline rigs on partial extracts).
+    guard = Euphemia.fill_guard_problems(wcon; days=p.days, asof=asof, zones=zones)
     Euphemia.DBInterface.close!(wcon); Euphemia.DuckDB.close(wdb)
+    if !isempty(guard)
+        foreach(g -> println(stderr, "FILL GUARD: ", g), guard)
+        isempty(get(ENV, "EUPHEMIA_DISABLE_FILL_GUARD", "")) &&
+            error("fill guard: $(length(guard)) problem(s) in the filled inputs; not publishing $out " *
+                  "(EUPHEMIA_DISABLE_FILL_GUARD=1 to report only)")
+    end
     # Peak resident memory of this process (kB) from the kernel: the runner image has no /usr/bin/time.
     vmhwm = try parse(Int, match(r"VmHWM:\s*(\d+)", read("/proc/self/status", String))[1]) catch; -1 end
     info = Dict("profile" => string(profile), "start" => start === nothing ? nothing : string(start),
@@ -163,6 +174,7 @@ function main(argv)
                 "map_start" => needs === nothing || needs.map_start === nothing ? nothing : string(needs.map_start),
                 "history_start" => needs === nothing || needs.history_start === nothing ? nothing : string(needs.history_start),
                 "absent_in_source" => absent,
+                "guard_problems" => guard,
                 "windows" => windows,
                 "seeds" => [Dict("table" => s.table, "rows" => s.rows, "seconds" => round(s.seconds, digits=2)) for s in seeded])
     open(joinpath(tmp, "fill.json"), "w") do io

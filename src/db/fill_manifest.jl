@@ -580,3 +580,90 @@ function resolve_rescore_start(; zones::Vector{String}, conn_str::AbstractString
         DuckDB.close(db)
     end
 end
+
+# ---------------------------------------------------------------------------
+# post-fill sanity guard (replay-1126, Q2)
+# ---------------------------------------------------------------------------
+# On 25 Nov 2026 a concurrent ETL deleted the Oct+Nov rows of entsoe.aggregated_generation_per_type
+# and re-uploaded them in a separate transaction; the evening forecast read the table in between,
+# fleet completion found no recent output in any zone, ~20 GW of supply vanished from the books and
+# 25 zones cleared at the 3,000 EUR cap. A fill taken in such a window must fail (the job's crash
+# retry re-fills) instead of publishing.
+
+"Tables the book build reads; a fill that copied one of them must not leave it empty."
+const FILL_GUARD_REQUIRED = Set([
+    "entsoe.day_ahead_total_load_forecast", "entsoe.actual_total_load",
+    "entsoe.generation_forecasts_for_wind_and_solar", "entsoe.energy_prices",
+    "entsoe.offered_transfer_capacities_implicit", "entsoe.physical_flows",
+    "entsoe.aggregated_generation_per_type", "entsoe.production_and_generation_units",
+    "entsoe.unavailability_of_production_and_generation_units",
+    "entsoe.actual_generation_output_per_generation_unit", "yfinance.ttf_f", "yfinance.eua_co2"])
+
+"Realized feeds whose recent days must be populated per zone: (table, zone column)."
+const FILL_GUARD_RECENT = [("entsoe.aggregated_generation_per_type", "area_map_code"),
+                           ("entsoe.actual_total_load", "area_map_code")]
+
+"""
+    fill_guard_problems(con; days, asof, zones, recent_days=7, baseline_days=90,
+                        max_missing_zones=4, min_volume_ratio=0.5) -> Vector{String}
+
+Checks a filled inputs DuckDB (open connection `con`, `_fill.windows` present) and returns the
+problems found (empty = healthy). Pure DuckDB: no Postgres.
+
+1. Every FILL_GUARD_REQUIRED table this fill copied has rows (a table the profile does not fill is
+   not checked; one recorded `absent` in the source is a problem).
+2. For each FILL_GUARD_RECENT table the fill copied, at every reference day `ref = min(d, asof)`
+   over the run's `days`: the footprint `zones` that have rows in the baseline
+   `[ref - baseline_days, ref - recent_days)` but none in the recent `[ref - recent_days, ref)`
+   must be at most `max_missing_zones`, and the recent rows per day must be at least
+   `min_volume_ratio` x the baseline rows per day. A reference day whose baseline is empty
+   (e.g. a fill that does not reach back that far) is skipped.
+"""
+function fill_guard_problems(con; days, asof::Date, zones, recent_days::Int=7, baseline_days::Int=90,
+                             max_missing_zones::Int=4, min_volume_ratio::Float64=0.5)
+    problems = String[]
+    q(sql) = collect(DBInterface.execute(con, sql))
+    win = Dict{String,Tuple{String,Int}}()
+    for r in q("SELECT schema_name || '.' || table_name AS t, kind, max(n_rows) AS n FROM _fill.windows GROUP BY 1, 2")
+        t = String(r.t)
+        # a table with both an absent and a filled row keeps the filled one
+        (haskey(win, t) && win[t][1] != "absent") && continue
+        win[t] = (String(r.kind), Int(r.n))
+    end
+    for t in sort(collect(FILL_GUARD_REQUIRED))
+        haskey(win, t) || continue
+        kind, n = win[t]
+        kind == "absent" && (push!(problems, "$t is absent in the source"); continue)
+        n == 0 && push!(problems, "$t is empty after the fill (0 rows)")
+    end
+    zl = join(("'" * replace(z, "'" => "''") * "'" for z in zones), ", ")
+    refs = sort(unique(min(d, asof) for d in days))
+    for (t, zc) in FILL_GUARD_RECENT
+        (haskey(win, t) && win[t][1] != "absent" && win[t][2] > 0) || continue
+        for ref in refs
+            r0, r1, b0 = ref - Day(recent_days), ref, ref - Day(baseline_days)
+            row = only(q("""
+                SELECT count(DISTINCT $zc) FILTER (WHERE date_time_utc <  TIMESTAMP '$r0') AS z_base,
+                       count(*)            FILTER (WHERE date_time_utc <  TIMESTAMP '$r0') AS n_base,
+                       count(*)            FILTER (WHERE date_time_utc >= TIMESTAMP '$r0') AS n_recent,
+                       list(DISTINCT $zc)  FILTER (WHERE date_time_utc <  TIMESTAMP '$r0') AS base_zones,
+                       list(DISTINCT $zc)  FILTER (WHERE date_time_utc >= TIMESTAMP '$r0') AS recent_zones
+                FROM $t
+                WHERE $zc IN ($zl) AND date_time_utc >= TIMESTAMP '$b0' AND date_time_utc < TIMESTAMP '$r1'
+                """))
+            Int(row.z_base) == 0 && continue
+            base = Set(String.(coalesce(row.base_zones, String[])))
+            recent = Set(String.(coalesce(row.recent_zones, String[])))
+            missing = sort(collect(setdiff(base, recent)))
+            length(missing) > max_missing_zones &&
+                push!(problems, "$t: $(length(missing)) of $(length(base)) zones have no rows in [$r0, $r1) " *
+                                "(baseline from $b0): $(join(missing, ","))")
+            rate_base = Int(row.n_base) / (baseline_days - recent_days)
+            rate_recent = Int(row.n_recent) / recent_days
+            rate_recent < min_volume_ratio * rate_base &&
+                push!(problems, "$t: $(round(Int, rate_recent)) rows/day in [$r0, $r1) vs $(round(Int, rate_base)) " *
+                                "in the baseline (< $(min_volume_ratio)x)")
+        end
+    end
+    return problems
+end
