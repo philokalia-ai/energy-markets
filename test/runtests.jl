@@ -255,6 +255,8 @@ println()
 
     @testset "Fill manifest + strict read guard (temp DuckDB)" begin
         include(joinpath(@__DIR__, "test_fill_manifest.jl"))
+        # post-fill guard: required tables non-empty, recent realized feeds present (replay-1126 Q2)
+        include(joinpath(@__DIR__, "test_fill_guard_recent.jl"))
     end
 
     @testset "Fill guard reaches the outer catches (own process: loads bin/daily_forecast.jl)" begin
