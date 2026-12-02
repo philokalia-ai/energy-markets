@@ -22,6 +22,13 @@ let db = DuckDB.DB(RES); con = DBInterface.connect(db); x(s) = DBInterface.execu
     x("INSERT INTO simulations.transfer_ops VALUES (1, 'forecast_slice', '{}', now(), now(), 'ok'), (2, 'forecast_slice', '{}', now(), NULL, NULL)")
     x("""INSERT INTO simulations.transfer_ops VALUES (3, 'forecast_slice',
          '{"provisional":[{"reason":"carry","zone":"RS","feed":"load","utc_day":"2026-11-28","from":"2026-11-26"}]}', now(), now(), 'ok')""")
+    # the network provisional: the morning slice of 29 Nov (provisional, no data retry), and 30 Nov replaced by a plain
+    # lead1-slot write (op 5 names what it replaced)
+    ins(Date(2026, 11, 29), 1, "weather+network", ["GR", "FI"], 4)
+    ins(Date(2026, 11, 30), 1, "weather", ["GR", "FI", "SE1"], 5)
+    x("""INSERT INTO simulations.transfer_ops VALUES (4, 'forecast_slice',
+         '{"provisional":[{"reason":"network","utc_day":"2026-11-29","links":84,"links_prev_day":108,"jao_ready":false,"jao":"nordic 0/22 h"}],"replaces":[]}', now(), now(), 'ok'),
+         (5, 'forecast_slice', '{"provisional":[],"replaces":["weather+network"]}', now(), now(), 'ok')""")
     DBInterface.close!(con); close(db)
 end
 
@@ -37,7 +44,7 @@ run_presence(mode, d1) = read(`$jl --startup-file=no --project=$(dirname(@__DIR_
     src = Dict((s["market_date"], s["lead_days"]) => s["source"] for s in p["slices"])
     @test src[("2026-11-25", 1)] == "transferred" && src[("2026-11-26", 2)] == "seeded" &&
           src[("2026-11-27", 3)] == "not_transferred"
-    @test all(s["input_mode"] == "weather" for s in p["slices"])
+    @test all(startswith(s["input_mode"], "weather") for s in p["slices"])   # the track and its provisional twins
     # a day with only an untransferred write, and a track without lead 1, are MISSING
     @test occursin("MISSING", run_presence("weather", "2026-11-27"))
     out2 = run_presence("entsoe", "2026-11-25")
@@ -51,4 +58,17 @@ run_presence(mode, d1) = read(`$jl --startup-file=no --project=$(dirname(@__DIR_
     @test c["provisional"]["input_mode"] == "entsoe+carry" && c["provisional"]["reasons"] == ["carry"]
     @test c["provisional"]["records"] == [Dict("reason" => "carry", "zone" => "RS", "feed" => "load",
                                                "utc_day" => "2026-11-28", "from" => "2026-11-26")]
+    @test c["final"] == false && isempty(c["replaced"])
+    # a network-only provisional lead-1 slice needs no data retry: present (the dispatcher stops), not final
+    out4 = run_presence("weather", "2026-11-29")
+    @test occursin("lead-1 2026-11-29 weather: PRESENT as provisional (no data retry; a later slot writes the plain slice) | " *
+                   "PROVISIONAL slice weather+network (2 zones; network UTC 2026-11-29: 84/108 links, JAO not ready)", out4)
+    n = JSON.parsefile(joinpath(TMP, "p-weather-2026-11-29.json"))["lead1"]
+    @test n["present"] == true && n["final"] == false && n["provisional"]["reasons"] == ["network"]
+    # the plain slice that replaced it: final, and `replaced` names the provisional mode (→ the postsim re-emission)
+    out5 = run_presence("weather", "2026-11-30")
+    @test occursin("PRESENT (72 rows, 3 zones) | replaced weather+network", out5)
+    r = JSON.parsefile(joinpath(TMP, "p-weather-2026-11-30.json"))["lead1"]
+    @test r["present"] && r["final"] && r["replaced"] == ["weather+network"] && r["provisional"] === nothing
+    @test isempty(JSON.parsefile(joinpath(TMP, "p-weather-2026-11-25.json"))["lead1"]["replaced"])
 end

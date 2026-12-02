@@ -151,6 +151,24 @@ qslice(md, zones, p) = Dict(z => Dict(h => p for h in qhours(md)) for z in zones
         @test !is_provisional("entsoe") && !is_provisional("entsoe_persist") && is_provisional("weather+carry")
     end
 
+    @testset "PROVISIONAL (network): the plain write records the provisional modes it replaces" begin
+        md6 = md + Day(6)
+        rec = [Dict{String,Any}("reason" => "network", "utc_day" => string(md6), "links" => 84, "links_prev_day" => 108,
+                                "jao_ready" => false, "jao" => "nordic 0/22 h")]
+        live(mode) = fp("market_date = \$1 AND lead_days = 1 AND input_mode = \$2", Any[md6, mode])
+        @test write_forecast!(md6, 1, pm, slice(md6, ["GR", "BG"], 70.0), "weather+network"; provisional=rec) == 48
+        p = JSON.parse(ops().params[end])
+        @test p["input_mode"] == "weather+network" && p["provisional"] == rec && isempty(p["replaces"])
+        # the lead1 slot writes the plain slice: the provisional one goes, and the op names it (→ postsim re-emission)
+        @test write_forecast!(md6, 1, pm, slice(md6, ["GR", "BG"], 71.0), "weather") == 48
+        @test nrow(live("weather+network")) == 0 && nrow(live("weather")) == 48
+        p = JSON.parse(ops().params[end])
+        @test p["replaces"] == ["weather+network"] && p["drop_provisional_of"] == "weather"
+        # a second plain write (nothing left to replace) names nothing
+        @test write_forecast!(md6, 1, pm, slice(md6, ["RO"], 72.0), "weather") == 24
+        @test isempty(JSON.parse(ops().params[end])["replaces"])
+    end
+
     @testset "input corrections: first vintage wins locally, one op" begin
         n0 = nrow(ops())
         h = DateTime(2026, 11, 24, 10)
@@ -216,4 +234,7 @@ end
     @test !occursin("ENERGY_CONN_STR is not set", out)                                # dry run needs no Postgres
     # PROVISIONAL: every live daily-forecast write drops the slice's provisional twins
     @test occursin("input_mode LIKE 'entsoe+%' AND is_retro = false;", out)
+    # ... and a provisional op never lands over a live plain slice (the morning/lead1 race)
+    @test occursin("AND input_mode = 'entsoe' AND is_retro = false) THEN", out)
+    @test occursin("a plain weather slice exists — the provisional slice is not written", out)
 end

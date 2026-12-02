@@ -3,7 +3,9 @@
 # The 06:30 daily-forecast run issues the pre-gate overlay from settled prices only. By 10:40 UTC
 # tomorrow's lead-1 physics sim is frozen, so this job re-issues the overlay with that sim as a
 # known-future covariate (`--mode postsim`). The emitter uses only sim vintages and inputs made at or
-# before the D-1 gate (10:00 UTC) and refuses when none exists, so the issue is always pre-gate.
+# before the D-1 gate (12:00 Brussels: 11:00 UTC in winter, 10:00 in summer) and refuses when none exists, so the
+# issue is always pre-gate. A lead1 run that replaces a provisional lead-1 slice re-emits this overlay itself
+# (daily-forecast.yml tsfm-overlay, postsim).
 # The rows land in simulations.tsfm_overlay as a separate, later vintage; the 11:30 UTC
 # publish-web-data run exports it and the site then shows "Timestral + physics".
 #

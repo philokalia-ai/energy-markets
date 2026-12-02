@@ -17,10 +17,10 @@ Information set (enforced in `build_context` / `sim_known`, tested in test/test_
   * --mode pregate0630: prices only, issue_utc = D-1 06:30 UTC;
   * --mode postsim: + the live lead-1 weather-track `sim` as a known-future covariate, using only
     sim rows with prediction_made_utc <= issue_utc, where issue_utc = the latest made time of D's
-    lead-1 sim AT OR BEFORE the D-1 gate (10:00 UTC). D's lead-1 sim was made 08:16-10:06 UTC D-1
+    lead-1 sim AT OR BEFORE the D-1 gate (12:00 Brussels: 11:00 UTC in winter, 10:00 in summer). D's lead-1 sim was made 08:16-10:06 UTC D-1
     in Sep-Nov 2026; a vintage made after the gate is never used (an earlier one is, if it exists),
     and the run refuses (ValueError) only when no vintage of D's lead-1 sim was made by the gate.
-    `after_gate` (issue_utc > D-1 10:00 UTC) therefore stays False in postsim.
+    `after_gate` (issue_utc > the D-1 gate) therefore stays False in postsim.
   * input_mode in the output says which of the two a row is.
   * TSFM_ARM=timestral-209m-phys (opt-in, postsim only): the phase-2 physics arm C — known-future
     covariates [sim, residual load = ENTSO-E D-1 load - wind - solar forecasts, gas-CCGT SRMC =
@@ -28,7 +28,7 @@ Information set (enforced in `build_context` / `sim_known`, tested in test/test_
     (39 zones, 54,231 cells): MAE 22.8 vs 25.1 (sim only) / 28.0 (prices only), AUC<=0 0.972; see
     docs/experiments/tsfm-2026-11/physics.md.
     Publication control (`physics_covariates`): raw load/RES rows enter only if their publication
-    stamp (update_time_utc) is set and <= the D-1 gate (10:00 UTC), filtered BEFORE hourly
+    stamp (update_time_utc) is set and <= the D-1 gate (12:00 Brussels), filtered BEFORE hourly
     aggregation; a delivery-day hour left without a verified value falls back to the residual load
     of t-168 h (as arm C-pre), a context hour stays missing; a RES type that exists for the zone
     but is missing after the filter makes the hour missing (never "0 MW"). issue_utc = max(sim issue,
@@ -84,7 +84,11 @@ import pandas as pd
 
 ATH = "Europe/Athens"
 CTX_HOURS = 8192
-GATE_UTC_HOUR = 10          # conservative: 12:00 CEST = 10:00 UTC; 11:00 UTC in winter
+# The SDAC gate: 12:00 Brussels on D-1 (11:00 UTC in winter, 10:00 UTC in summer), as bin/emit_model_lines.py and
+# Euphemia.auction_gate_utc(:auction_local). Until 2026-12 this was a fixed, conservative 10:00 UTC; the lead-1
+# slot that replaces a provisional 'weather+network' slice (bin/daily_forecast.jl NETWORK, the 09:55 slot,
+# made ~10:05-10:30 UTC) can only feed the overlay under the real gate.
+GATE_TZ = "Europe/Brussels"
 # Hourly quantities of one vintage: the TSFM lines and the probabilities live in the SAME table
 # with the same vintage key, so a reader can never pair a line of one issue with risk of another.
 HOUR_QUANTITIES = ("tsfm_median", "tsfm_q10", "tsfm_q90", "p_le0", "p_le0_tsfm", "p_le0_logit")
@@ -194,8 +198,10 @@ def build_context(prices: pd.DataFrame, zones, delivery, ctx_hours: int = CTX_HO
 
 
 def gate_utc(delivery) -> pd.Timestamp:
-    """The (conservative) D-1 auction gate of Athens market day D, naive UTC: D-1 10:00 UTC."""
-    return pd.Timestamp(delivery).normalize() - pd.Timedelta(days=1) + pd.Timedelta(hours=GATE_UTC_HOUR)
+    """The D-1 auction gate of Athens market day D, naive UTC: D-1 12:00 Brussels (11:00 UTC in winter, 10:00 UTC
+    in summer)."""
+    d1 = pd.Timestamp(delivery).normalize() - pd.Timedelta(days=1)
+    return (pd.Timestamp(d1.year, d1.month, d1.day, 12).tz_localize(GATE_TZ).tz_convert("UTC").tz_localize(None))
 
 
 def sim_known(sim: pd.DataFrame, delivery):
@@ -569,7 +575,7 @@ OVERLAY_UPSERT = """INSERT INTO simulations.tsfm_overlay
 def write_db(hourly, day, arm, cx=None, allow_after_gate=False):
     """Idempotent: CREATE ... IF NOT EXISTS, then upserts, one transaction."""
     if hourly.after_gate.any() and not allow_after_gate:
-        raise SystemExit("refusing to publish an after-gate overlay (issue_utc > D-1 10:00 UTC); "
+        raise SystemExit("refusing to publish an after-gate overlay (issue_utc > the D-1 gate, 12:00 Brussels); "
                          "use --mode pregate0630 or --allow-after-gate")
     rows = db_rows(hourly, day, arm)
     own = cx is None

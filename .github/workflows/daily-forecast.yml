@@ -89,6 +89,10 @@ env:
 jobs:
   daily-forecast:
     runs-on: energy-markets-k8s
+    outputs:
+      # 'true' when this run's plain lead-1 weather slice replaced a provisional one (presence lead1.replaced):
+      # the tsfm-overlay job below then re-emits the postsim overlay on the replacing sim
+      postsim: ${{ steps.presence.outputs.postsim }}
     timeout-minutes: 150   # step timeouts (fill 25 + clears 75 + transfer 10 + score 15 + transfer 10) fit inside
     env:
       # Run-local DuckDB pair: inputs.duckdb (filled from Postgres, read-only) + results.duckdb (seeded with the
@@ -162,6 +166,7 @@ jobs:
 
           export OPTIMIZER MAX_LEAD_DAYS MIN_LEAD_DAYS FORCE_RERUN SKIP_CLEAR INPUT_MODE EUPHEMIA_FORECAST_PREGATE
           [ -n "${EUPHEMIA_REQUIRE_JAO:-}" ] && export EUPHEMIA_REQUIRE_JAO
+          [ -n "${EUPHEMIA_LEAD1_EARLY:-}" ] && export EUPHEMIA_LEAD1_EARLY
           # later steps (horizon, presence) need the resolved profile and track
           { echo "RUN_PROFILE=$PROFILE"
             echo "FORECAST_INPUT_MODE=$INPUT_MODE"; } >> "$GITHUB_ENV"
@@ -218,6 +223,7 @@ jobs:
       # whose transfer committed). ceres' lead-1 retry loop reads the `presence` artifact of the run it
       # dispatched (by dispatch_id) instead of querying Postgres.
       - name: Forecast presence (artifact for the dispatcher)
+        id: presence
         if: ${{ !cancelled() }}
         run: |
           if [ ! -f "$RUN_DIR/results.duckdb" ]; then echo "::warning::no results DuckDB — no presence"; exit 0; fi
@@ -226,6 +232,11 @@ jobs:
             --input-mode "${FORECAST_INPUT_MODE:-weather}" --lead1-date "$LEAD1_DATE" \
             --profile "${RUN_PROFILE:-manual}" --dispatch-id "${{ github.event.inputs.dispatch_id }}" \
             --out "$RUN_DIR/presence.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          # the overlay follows the physics: a replaced provisional weather lead-1 slice → re-emit the postsim overlay
+          if [ "${FORECAST_INPUT_MODE:-}" = weather ] && python3 -c "import json,sys; \
+               sys.exit(0 if json.load(open('$RUN_DIR/presence.json'))['lead1'].get('replaced') else 1)"; then
+            echo "postsim=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Upload presence artifact
         if: ${{ !cancelled() && hashFiles('run-local/presence.json') != '' }}
@@ -346,16 +357,22 @@ jobs:
   # 2 cores); a reviewer run exceeded 420 s under heavier contention. The emitter
   # bound (30 min) is ~4x the worst observed, leaving room for production
   # scanner latency; the job bound is the sum of the step bounds.
+  # POSTSIM RE-EMISSION (replay-1126 Q4, the NETWORK provisional of bin/daily_forecast.jl): when a lead1/morning
+  # run's plain lead-1 weather slice replaced a provisional 'weather+network' one (daily-forecast output `postsim`),
+  # this job re-emits the postsim overlay on the replacing sim (`--mode postsim`: the latest lead-1 vintage made by
+  # the gate) and re-publishes, so the overlay follows the physics whether the replacement lands before or after
+  # the 10:40 tsfm-postsim run. Same vintage key, later issue: it supersedes the earlier postsim rows.
   tsfm-overlay:
     needs: daily-forecast
-    # the pre-gate overlay belongs to the 06:30 pre-gate run only (not to ceres' lead1/morning/entsoe dispatches)
-    if: ${{ always() && needs.daily-forecast.result == 'success' && (github.event.inputs.run_profile || 'pregate') == 'pregate' }}
+    # the pre-gate overlay belongs to the 06:30 pre-gate run; ceres' lead1/morning dispatches run it (postsim) only
+    # when they replaced a provisional lead-1 slice
+    if: ${{ always() && needs.daily-forecast.result == 'success' && ((github.event.inputs.run_profile || 'pregate') == 'pregate' || needs.daily-forecast.outputs.postsim == 'true') }}
     runs-on: energy-markets-k8s
     timeout-minutes: 150
     env:
       HF_HOME: ${{ github.workspace }}/.hf
       TSFM_ARM: timestral-209m      # pluggable: any arm registered in bin/emit_tsfm_overlay.py ARMS
-      OVERLAY_MODE: pregate0630
+      OVERLAY_MODE: ${{ (github.event.inputs.run_profile || 'pregate') == 'pregate' && 'pregate0630' || 'postsim' }}
       TSFM_THREADS: "4"
       RUN_DIR: ${{ github.workspace }}/run-local
     steps:
@@ -385,6 +402,7 @@ jobs:
           VIRTUAL_ENV=.venv-overlay uv pip install --index-strategy unsafe-best-match \
             -r bin/requirements-overlay.txt
 
+      # the step name is the Postgres-access allowlist key (test/test_pg_access.py); it also runs the postsim re-emission
       - name: TSFM overlay (Timestral, pre-gate)
         timeout-minutes: 30
         env:

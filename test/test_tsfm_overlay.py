@@ -93,22 +93,36 @@ class InformationSetTest(unittest.TestCase):
         self.assertEqual(m.known.shape, (2, 1, 500 + 24))
         self.assertFalse(np.any(m.known == 9999.0))
 
+    def test_postsim_uses_the_0955_slot_vintage_in_winter(self):
+        # The lead1 09:55 slot replaces a provisional 'weather+network' slice with a vintage made ~10:20 UTC: before
+        # the winter gate (11:00 UTC) it is the postsim issue; in summer (gate 10:00 UTC) the same clock time is not.
+        rows, issue = ov.sim_known(self.sim_frame(made_d="2026-11-14 10:20"), "2026-11-15")
+        self.assertEqual(issue, pd.Timestamp("2026-11-14 10:20"))
+        summer = pd.DataFrame([(z, h, 50.0, pd.Timestamp("2027-07-14 10:20"))
+                               for h in ov.market_day_hours("2027-07-15") for z in ZONES],
+                              columns=["zone", "t", "sim", "made"])
+        with self.assertRaisesRegex(ValueError, "made by the gate"):
+            ov.sim_known(summer, "2027-07-15")
+
     def test_postsim_only_vintage_after_gate_refuses_and_missing_sim(self):
-        # D's only lead-1 vintage was made at 10:20 UTC D-1 (after the 10:00 gate): refuse.
+        # D's only lead-1 vintage was made at 11:20 UTC D-1 (after the winter gate, 12:00 Brussels = 11:00 UTC): refuse.
         with self.assertRaisesRegex(ValueError, "made by the gate"):
             ov.overlay(StubModel(), prices(), ZONES, "2026-11-15", "postsim",
-                       sim=self.sim_frame(made_d="2026-11-14 10:20"), ctx_hours=500)
+                       sim=self.sim_frame(made_d="2026-11-14 11:20"), ctx_hours=500)
         with self.assertRaisesRegex(ValueError, "no lead-1 sim"):
             ov.sim_known(self.sim_frame()[lambda s: s.t < pd.Timestamp("2026-11-14 22:00")], "2026-11-15")
 
     def test_postsim_picks_latest_vintage_made_by_the_gate(self):
-        # Gate bug (phase 3): D's lead-1 sim has vintages 09:13 (sim 50) and a 10:06 re-run (sim 9999,
-        # observed 10:04-10:06 on 7 days in Oct 2026). The 10:06 one must be ignored, not refuse the run.
+        # Gate bug (phase 3): D's lead-1 sim has vintages 09:13 (sim 50) and a post-gate re-run (sim 9999).
+        # The post-gate one must be ignored, not refuse the run. The gate is 12:00 Brussels: 11:00 UTC in winter.
         sim = self.sim_frame(made_d="2026-11-14 09:13")
         rerun = sim[sim.made == pd.Timestamp("2026-11-14 09:13")].assign(sim=9999.0,
-                                                                         made=pd.Timestamp("2026-11-14 10:06"))
+                                                                         made=pd.Timestamp("2026-11-14 11:06"))
         sim = pd.concat([sim, rerun], ignore_index=True)
-        self.assertEqual(ov.gate_utc("2026-11-15"), pd.Timestamp("2026-11-14 10:00"))
+        self.assertEqual(ov.gate_utc("2026-11-15"), pd.Timestamp("2026-11-14 11:00"))
+        self.assertEqual(ov.gate_utc("2026-07-15"), pd.Timestamp("2026-07-14 10:00"))   # summer: 10:00 UTC
+        self.assertEqual(ov.gate_utc("2026-03-30"), pd.Timestamp("2026-03-29 10:00"))   # D-1 = the DST Sunday
+        self.assertEqual(ov.gate_utc("2026-10-26"), pd.Timestamp("2026-10-25 11:00"))
         rows, issue = ov.sim_known(sim, "2026-11-15")
         self.assertEqual(issue, pd.Timestamp("2026-11-14 09:13"))
         self.assertFalse((rows.sim == 9999.0).any())
@@ -175,9 +189,9 @@ class InformationSetTest(unittest.TestCase):
         self.assertFalse(hourly.after_gate.any())
 
     def test_physics_load_published_after_gate_never_enters(self):
-        # The store holds only a 10:30 revision (5,850 MW) of D's load: it must not enter, D falls
+        # The store holds only an 11:30 revision (5,850 MW) of D's load: it must not enter, D falls
         # back to t-168 h, and the stamp stays at the sim issue (the reviewer's counterexample).
-        m, hourly = self.run_phys(d_load=5850.0, d_load_upd=pd.Timestamp("2026-11-14 10:30"))
+        m, hourly = self.run_phys(d_load=5850.0, d_load_upd=pd.Timestamp("2026-11-14 11:30"))
         np.testing.assert_allclose(m.known[0, 1, -24:], 850.0)       # persistence, GR
         np.testing.assert_allclose(m.known[1, 1, -24:], 1000.0)      # persistence, DE_LU
         self.assertFalse(np.any(np.isin(m.known[:, 1, :], [5850.0, 5700.0])))
@@ -188,15 +202,15 @@ class InformationSetTest(unittest.TestCase):
         np.testing.assert_allclose(m2.known[:, 1, -24:], m.known[:, 1, -24:])
 
     def test_physics_res_published_after_gate_never_enters(self):
-        # GR wind for D only as a 10:30 revision: neither its value nor "0 MW wind" may be used.
-        m, hourly = self.run_phys(d_wind=1e5, d_wind_upd=pd.Timestamp("2026-11-14 10:30"))
+        # GR wind for D only as an 11:30 revision: neither its value nor "0 MW wind" may be used.
+        m, hourly = self.run_phys(d_wind=1e5, d_wind_upd=pd.Timestamp("2026-11-14 11:30"))
         np.testing.assert_allclose(m.known[0, 1, -24:], 850.0)       # persistence, not 1100 - 0 - 50
         np.testing.assert_allclose(m.known[1, 1, -24:], 1100.0)      # DE_LU unaffected
         self.assertTrue(np.all(np.abs(m.known[0, 1, :]) < 5e4))
         self.assertTrue((hourly.issue_utc == pd.Timestamp("2026-11-14 09:13")).all())
 
     def test_physics_pre_gate_revision_enters_and_moves_the_stamp(self):
-        # A 09:40 load revision (after the 09:13 sim, before the 10:00 gate) is used, and the vintage
+        # A 09:40 load revision (after the 09:13 sim, before the 11:00 UTC winter gate) is used, and the vintage
         # is stamped 09:40 so its information set covers every input actually read.
         m, hourly = self.run_phys(d_load=1200.0, d_load_upd=pd.Timestamp("2026-11-14 09:40"))
         np.testing.assert_allclose(m.known[0, 1, -24:], 1050.0)
@@ -208,14 +222,14 @@ class InformationSetTest(unittest.TestCase):
         # One zone and no RES columns: the residual-load frame is a single homogeneous block, whose
         # to_numpy() is a read-only view under pandas copy-on-write. The delivery fallback (t-168 h
         # where D's load was published after the gate) must still be assignable (#436 review P3).
-        load, res, fuel = self.phys_frames(d_load=5850.0, d_load_upd=pd.Timestamp("2026-11-14 10:30"))
+        load, res, fuel = self.phys_frames(d_load=5850.0, d_load_upd=pd.Timestamp("2026-11-14 11:30"))
         load = load[load.zone == "DE_LU"]
         res = res[res.zone == "DE_LU"]                                # empty: DE_LU reports no RES
         hours = ov.market_day_hours("2026-11-15")
         grid = pd.date_range(hours[0] - pd.Timedelta(hours=400), periods=400, freq="h")
         known, pub = ov.physics_covariates(load, res, fuel, ["DE_LU"], grid, hours, ov.gate_utc("2026-11-15"))
         self.assertEqual(known.shape, (1, 2, 424))
-        np.testing.assert_allclose(known[0, 0, -24:], 1000.0)          # persistence, not the 10:30 revision
+        np.testing.assert_allclose(known[0, 0, -24:], 1000.0)          # persistence, not the 11:30 revision
         self.assertEqual(pub, self.EARLY)
 
     def test_probabilities_and_blend(self):

@@ -126,7 +126,9 @@ function export_scoreboard_parquet()
     # second code_version must not double-count.
     scores = Euphemia.sql2df_with_retry("""
         WITH $(CHOSEN_SLICE_CTE)
-        SELECT s.bidding_zone AS z, s.lead_days, s.input_mode AS mode,
+        -- a provisional slice that stood final (weather+network, entsoe+carry) counts in its track's record:
+        -- pooled under the base mode (at most one per day: a plain write deletes its provisional twin)
+        SELECT s.bidding_zone AS z, s.lead_days, split_part(s.input_mode, '+', 1) AS mode,
                to_char(s.market_date, 'YYYY-MM') AS month,
                s.market_date, s.code_version AS cv, s.mae, s.bias, s.corr,
                $(q15_select("s"))
