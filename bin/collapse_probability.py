@@ -376,7 +376,7 @@ def live_baseline(live_dir, start, end):
     for path in sorted(Path(live_dir).glob("*.json")):
         doc = json.loads(path.read_text())
         for day in doc["days"]:
-            if day["lead_days"] != 1 or day["input_mode"] != "weather" or not start <= day["date"] <= end:
+            if day["lead_days"] != 1 or day["input_mode"].split("+")[0] != "weather" or not start <= day["date"] <= end:
                 continue
             for t, sim, actual in zip(day["hours"], day["sim"], day["actual"]):
                 if sim is not None and actual is not None:

@@ -16,7 +16,9 @@
 #                          + slice DELETE; then INSERT … SELECT from the stage. An op with delete_scope
 #                          "slice" (horizon_forecast.jl's persistence leads) clears the whole slice instead of
 #                          the written zones, as its LibPQ write did; a "drop_provisional_of" BASE (a live
-#                          daily-forecast write) also deletes the slice's provisional twins BASE+… ('entsoe+carry'). Every row carries the writer's
+#                          daily-forecast write) also deletes the slice's provisional twins BASE+… ('entsoe+carry',
+#                          'weather+network'); a provisional op writes nothing while the plain BASE slice is live
+#                          (a provisional never lands over a plain one). Every row carries the writer's
 #                          resolution_code (PT60M / PT15M); the column is added first when Postgres lacks it
 #                          (cv46 D1's catalog-first migration, PLPGSQL_RESOLUTION_COLUMN).
 #        input_corrections INSERT … SELECT … ON CONFLICT DO NOTHING (Postgres' own key, as the emitter did).
@@ -163,6 +165,15 @@ function plpgsql_forecast_slice(op_id, p, st)
       IF plan <> $(lit(plan)) THEN
         RAISE EXCEPTION '$who: the run applied plan $plan but Postgres now gives % (live rows: %) — refusing the transfer', plan, n_live;
       END IF;""")
+    # a provisional slice never lands over a plain one (the morning/lead1 race: both compute lead 1, the plain
+    # transfer commits first): with the plain `<base>` slice live, the provisional op writes nothing
+    pbase = first(split(mode, "+"))
+    guard = !is_retro && pbase != mode
+    guard && println(b, """
+      IF EXISTS (SELECT 1 FROM simulations.forecast_prices WHERE market_date = $(lit(md)) AND lead_days = $(lit(lead))
+                 AND input_mode = $(lit(String(pbase))) AND is_retro = false) THEN
+        RAISE NOTICE '$who: a plain $(pbase) slice exists — the provisional slice is not written';
+      ELSE""")
     if plan == "alongside"
         println(b, "  DELETE FROM simulations.forecast_prices WHERE $slice AND is_retro = true " *
                    "AND reset_tag = $(lit(tag)) AND code_version = $(lit(cv));")
@@ -194,6 +205,7 @@ function plpgsql_forecast_slice(op_id, p, st)
                    "lead_days = $(lit(lead)) AND input_mode LIKE $(lit(String(base) * "+%")) AND is_retro = false;")
     end
     println(b, "  INSERT INTO simulations.forecast_prices ($FP_COLS) SELECT $FP_COLS FROM $st;")
+    guard && println(b, "  END IF;")
     return String(take!(b))
 end
 

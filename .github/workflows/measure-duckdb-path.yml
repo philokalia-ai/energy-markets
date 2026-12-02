@@ -195,6 +195,7 @@ jobs:
             eval "$(bash bin/forecast_profile_env.sh "$P" "${{ github.event.inputs.require_jao || 'false' }}")" || exit 1
             export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE OPTIMIZER=highs
             if [ -n "${EUPHEMIA_REQUIRE_JAO:-}" ]; then export EUPHEMIA_REQUIRE_JAO; fi
+            if [ -n "${EUPHEMIA_LEAD1_EARLY:-}" ]; then export EUPHEMIA_LEAD1_EARLY; fi
             ( julia --project=. bin/measure_forecast_profile.jl --part clear --label duckdb --out "$OUT_DIR" &&
               if [ "$P" = morning ] || [ "$P" = entsoe ]; then
                 julia --project=. bin/measure_forecast_profile.jl --part horizon --label duckdb --out "$OUT_DIR"
@@ -219,6 +220,7 @@ jobs:
             eval "$(bash bin/forecast_profile_env.sh "$P" "${{ github.event.inputs.require_jao || 'false' }}")" || exit 1
             export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE OPTIMIZER=highs
             if [ -n "${EUPHEMIA_REQUIRE_JAO:-}" ]; then export EUPHEMIA_REQUIRE_JAO; fi
+            if [ -n "${EUPHEMIA_LEAD1_EARLY:-}" ]; then export EUPHEMIA_LEAD1_EARLY; fi
             ( julia --project=. bin/measure_forecast_profile.jl --part clear --label pg --out "$OUT_DIR" &&
               if [ "$P" = morning ] || [ "$P" = entsoe ]; then
                 julia --project=. bin/measure_forecast_profile.jl --part horizon --label pg --out "$OUT_DIR"

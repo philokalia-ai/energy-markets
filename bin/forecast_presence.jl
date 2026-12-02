@@ -7,20 +7,32 @@
 # in Postgres at fill time) or were written by an op of this run that the transfer applied (transfer_ops.done_at
 # set: marked only after the Postgres commit). A write whose transfer did not commit is reported, not counted.
 #
-# PROVISIONAL slices (bin/daily_forecast.jl PROVISIONAL_REASONS): `lead1.present` counts only the plain `MODE`
-# slice. A provisional lead-1 slice (`MODE+<reason>…`, e.g. `entsoe+carry`: a zone's missing D-1 feed carried from
-# its last known day) is reported under `lead1.provisional` — its reasons, and its records (for carry: zone, feed,
-# utc_day, from) when this run wrote it (they live in its transfer op) — and leaves `present` false, so the
-# dispatcher keeps retrying for complete inputs exactly as for a missing day; the provisional slice stands if
-# they never arrive.
+# PROVISIONAL slices (bin/daily_forecast.jl PROVISIONAL_REASONS): `lead1.final` counts only the plain `MODE`
+# slice. A provisional lead-1 slice (`MODE+<reason>…`) is reported under `lead1.provisional` — its reasons, and its
+# records when this run wrote it (they live in its transfer op). `lead1.present` is what the dispatcher (ceres
+# em_forecast_loop.sh) acts on — "no data retry needed": the plain slice, or a provisional slice none of whose
+# reasons a data retry can fix (DATA_RETRY_REASONS):
+#   - carry (`entsoe+carry`: a zone's missing D-1 feed carried from its last known day): present stays false, so
+#     the dispatcher keeps re-pulling the D-1 feeds and retrying exactly as for a missing day; the provisional
+#     slice stands if they never arrive;
+#   - network (`weather+network`: the morning slice cleared while the delivery day's network was incomplete):
+#     present is true. The lead1 profile's 08:55/09:55 slots (which pull JAO) write the plain slice; the
+#     dispatcher's re-pulls (ATC, load, wind/solar — not JAO) would only rewrite the provisional slice.
+# `lead1.replaced`: the provisional modes this run's plain lead-1 write dropped (transferred ops only); the
+# workflow re-emits the postsim Timestral overlay when it is non-empty.
 #
 # usage: julia --project=. bin/forecast_presence.jl --results-db PATH --input-mode MODE --lead1-date YYYY-MM-DD
 #                                                   --out presence.json [--profile P] [--dispatch-id ID]
 # Prints one summary line (also for $GITHUB_STEP_SUMMARY) and writes the JSON:
 #   {dispatch_id, run_profile, input_mode, lead1_date,
-#    lead1: {present, rows, zones, provisional: {input_mode, rows, zones, reasons, records: [{reason, ...}]} | null},
+#    lead1: {present, final, rows, zones, replaced: [mode, ...],
+#            provisional: {input_mode, rows, zones, reasons, records: [{reason, ...}]} | null},
 #    slices: [{market_date, lead_days, input_mode, rows, zones, source: seeded|transferred|not_transferred}]}
 using DuckDB, DataFrames, Dates, JSON
+
+"Provisional reasons a data retry by the dispatcher (re-pulling the D-1 feeds) can fix; any other reason is owned
+by a later slot (network: the lead1 profile) and needs no retry."
+const DATA_RETRY_REASONS = ("carry",)
 
 function parse_cli(argv)
     o = Dict{String,String}("profile" => "", "dispatch-id" => "")
@@ -56,6 +68,28 @@ function presence(path::AbstractString, input_mode::AbstractString, lead1_date::
             WHERE f.market_date >= \$1 AND f.is_retro = false AND f.input_mode LIKE \$2 || '%'
             GROUP BY ALL ORDER BY ALL""", Any[lead1_date, input_mode])
         return df
+    finally
+        DBInterface.close!(con)
+    end
+end
+
+"""The provisional modes dropped by this run's TRANSFERRED ops that wrote the plain `mode` slice of `d1` lead 1."""
+function replaced_modes(path::AbstractString, mode::AbstractString, d1::Date)
+    con = DBInterface.connect(DuckDB.DB, ":memory:")
+    try
+        DBInterface.execute(con, "ATTACH '$(replace(path, "'" => "''"))' AS r (READ_ONLY)")
+        isempty(q(con, "SELECT 1 FROM information_schema.tables WHERE table_catalog = 'r' " *
+                       "AND table_schema = 'simulations' AND table_name = 'transfer_ops'")) && return String[]
+        ops = q(con, """
+            SELECT DISTINCT o.params FROM r.simulations.forecast_prices f
+            JOIN r.simulations.transfer_ops o ON o.op_id = f.transfer_op_id
+            WHERE f.market_date = \$1 AND f.lead_days = 1 AND f.input_mode = \$2 AND f.is_retro = false
+              AND o.done_at IS NOT NULL""", Any[d1, mode])
+        out = Set{String}()
+        for p in ops.params
+            union!(out, String.(get(JSON.parse(String(p)), "replaces", Any[])))
+        end
+        return sort(collect(out))
     finally
         DBInterface.close!(con)
     end
@@ -98,8 +132,11 @@ function main()
                            "reasons" => split(pmode, "+")[2:end],
                            "records" => provisional_records(o["results-db"], pmode, d1))
     end
-    lead1 = Dict("present" => nrow(l1) > 0 && sum(l1.rows) > 0,
+    final = nrow(l1) > 0 && sum(l1.rows) > 0
+    no_retry = provisional !== nothing && !any(in(DATA_RETRY_REASONS), provisional["reasons"])
+    lead1 = Dict("present" => final || no_retry, "final" => final,
                  "rows" => isempty(l1) ? 0 : Int(sum(l1.rows)), "zones" => isempty(l1) ? 0 : Int(maximum(l1.zones)),
+                 "replaced" => final ? replaced_modes(o["results-db"], mode, d1) : String[],
                  "provisional" => provisional)
     out = Dict("dispatch_id" => o["dispatch-id"], "run_profile" => o["profile"], "input_mode" => mode,
                "lead1_date" => string(d1), "lead1" => lead1,
@@ -108,12 +145,16 @@ function main()
                                  "source" => String(r.source)) for r in eachrow(df)])
     open(o["out"], "w") do io; JSON.print(io, out, 2); end
     nt = count(==("not_transferred"), df.source)
-    rtxt(r) = r["reason"] == "carry" ? "carry $(r["zone"]) $(r["feed"]) $(r["utc_day"])←$(r["from"])" : String(r["reason"])
+    rtxt(r) = r["reason"] == "carry" ? "carry $(r["zone"]) $(r["feed"]) $(r["utc_day"])←$(r["from"])" :
+              r["reason"] == "network" ? "network UTC $(r["utc_day"]): $(r["links"])/$(r["links_prev_day"]) links, " *
+                                         "JAO $(r["jao_ready"] ? "ready" : "not ready")" : String(r["reason"])
     cnote = provisional === nothing ? "" :
         " | PROVISIONAL slice $(provisional["input_mode"]) ($(provisional["zones"]) zones" *
         (isempty(provisional["records"]) ? "" : "; " * join(rtxt.(provisional["records"]), ", ")) * ")"
-    println("lead-1 $(d1) $(mode): ", lead1["present"] ? "PRESENT ($(lead1["rows"]) rows, $(lead1["zones"]) zones)" : "MISSING",
-            cnote,
+    state = final ? "PRESENT ($(lead1["rows"]) rows, $(lead1["zones"]) zones)" :
+            no_retry ? "PRESENT as provisional (no data retry; a later slot writes the plain slice)" : "MISSING"
+    rnote = isempty(lead1["replaced"]) ? "" : " | replaced $(join(lead1["replaced"], ", "))"
+    println("lead-1 $(d1) $(mode): ", state, cnote, rnote,
             " | slices this run transferred: ", count(==("transferred"), df.source),
             nt > 0 ? " | NOT transferred: $nt" : "")
 end

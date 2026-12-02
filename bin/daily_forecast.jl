@@ -78,8 +78,21 @@
 #   RES used to be zeroed via renewable_modifier and re-injected as a
 #   separate extra_orders supply block, which bypassed net demand entirely —
 #   see docs/experiments/weather-track-hook-fix.md.)
-#   Rows are stamped input_mode='weather' (never suffixed — model load is the
-#   track's core, not a fill); the slice identity is
+#   Rows are stamped input_mode='weather' (model load is the track's core, not a
+#   fill), with one exception:
+#   NETWORK (replay-1126 Q4): the lead-1 slice of an EARLY run (the morning
+#   profile, EUPHEMIA_LEAD1_EARLY=true) issued while the delivery UTC day's
+#   network is incomplete — JAO not ready for D (jao_day_ready, per CCR) or fewer
+#   published in-footprint links for UTC D than for UTC D-1 — is stamped
+#   'weather+network' and is PROVISIONAL. The lead1 profile (08:55 REQUIRE_JAO /
+#   09:55) always writes the plain 'weather' slice; its transfer deletes the
+#   provisional one. Prices are not touched by this rule, only the label. Finality:
+#   from the gate the postsim overlay uses (PROVISIONAL_DEADLINE) the slice that
+#   exists is final — an early run writes plain and no run replaces a provisional
+#   slice, so the overlay always has a vintage made by its gate. The dispatcher's
+#   presence treats a network-only provisional slice as needing no data retry
+#   (the lead1 slots own it; bin/forecast_presence.jl).
+#   The slice identity is
 #   (market_date, lead_days, input_mode) so the two tracks NEVER overwrite
 #   each other. code_version is per-row PROVENANCE, not part of the slice
 #   identity: the no-clobber guard and the slice delete are CV-AGNOSTIC (a
@@ -123,7 +136,9 @@ const MAX_LEAD_DAYS = parse(Int, get(ENV, "MAX_LEAD_DAYS", "7"))
 # run that has JAO: 09:05 UTC with EUPHEMIA_REQUIRE_JAO=true (skips the day if
 # JAO has not published yet — the winter case) and 10:05 UTC without it (always
 # produces, JAO if present). Vintages stay immutable: whichever run writes
-# first wins and the other finds the slice present.
+# first wins and the other finds the slice present — except a provisional
+# 'weather+network' slice of the morning run (NETWORK below), which the lead1
+# slots replace until the provisional deadline.
 const MIN_LEAD_DAYS = parse(Int, get(ENV, "MIN_LEAD_DAYS", "1"))
 const REQUIRE_JAO = lowercase(get(ENV, "EUPHEMIA_REQUIRE_JAO", "false")) == "true"
 const FORCE_RERUN = lowercase(get(ENV, "FORCE_RERUN", "false")) == "true"
@@ -140,7 +155,19 @@ const CARRY_MAX_BACK_DAYS = 28
 # presence counts only the plain slice (bin/forecast_presence.jl), so it keeps retrying for complete inputs.
 # Its provenance is a list of records, each with a "reason" (for carry: zone, feed, utc_day, from). A new
 # trigger (e.g. a degraded network) adds a reason here and its records — no second mechanism.
-const PROVISIONAL_REASONS = ("carry",)
+const PROVISIONAL_REASONS = ("carry", "network")
+# NETWORK (weather track, lead 1): an EARLY lead-1 run (the morning profile; the lead1 profile's 08:55/09:55
+# slots finalize lead 1) stamps its slice 'weather+network' when the delivery day's network is incomplete at
+# issue (network_incomplete). Set by bin/forecast_profile_env.sh for the morning profile only.
+const LEAD1_EARLY = lowercase(get(ENV, "EUPHEMIA_LEAD1_EARLY", "false")) == "true"
+"""
+    provisional_deadline(day) -> DateTime (UTC)
+
+Finality of a provisional lead-1 slice of market day `day`: the gate of the postsim overlay
+(bin/emit_tsfm_overlay.py `gate_utc`, which uses only sim vintages made at or before it). From it on, the
+slice that exists is final: no run replaces a provisional slice, and an early run writes plain.
+"""
+provisional_deadline(day::Date) = Euphemia.auction_gate_utc(day)   # fixed D-1 10:00 UTC, as gate_utc
 "The provisional mode of `base` for `reasons` ('entsoe' + [\"carry\"] → 'entsoe+carry')."
 provisional_mode(base::AbstractString, reasons) = base * join("+" .* sort(unique(String.(reasons))))
 "`(base, reasons)` of an input mode: 'entsoe+carry' → (\"entsoe\", [\"carry\"]); a plain mode has no reasons."
@@ -332,6 +359,71 @@ function jao_day_ready(cov::AbstractDict, own_hours::Integer; slack::Integer=2)
     short = [c for c in ccrs if first(cov[c]) < need]
     desc = join(("$c $(first(cov[c]))/$own_hours h" for c in ccrs), ", ")
     return (isempty(short), desc)
+end
+
+"""
+    published_links(u, zones) -> Int
+
+Directed in-footprint links with a PUBLISHED capacity for UTC day `u`, as the store holds them now (before the
+network build adds any fallback): pairs with a Day-ahead implicit or explicit ATC row (both endpoints in
+`zones`), plus the zone pairs JAO maxBEX covers (Network.jao_maxbex, hubs mapped, footprint-internal).
+"""
+function published_links(u::Date, zones::Vector{String})
+    df = Euphemia.sql2df_with_retry("""
+        SELECT DISTINCT out_map_code AS s, in_map_code AS d FROM entsoe.offered_transfer_capacities_implicit
+        WHERE date_time_utc >= (\$1::timestamp AT TIME ZONE 'UTC') AND date_time_utc < (\$2::timestamp AT TIME ZONE 'UTC')
+          AND contract_type = 'Day-ahead' AND capacity_mw IS NOT NULL
+          AND out_map_code = ANY(\$3) AND in_map_code = ANY(\$3)
+        UNION
+        SELECT DISTINCT out_map_code AS s, in_map_code AS d FROM entsoe.offered_transfer_capacities_explicit
+        WHERE date_time_utc >= (\$1::timestamp AT TIME ZONE 'UTC') AND date_time_utc < (\$2::timestamp AT TIME ZONE 'UTC')
+          AND contract_type = 'Day-ahead' AND capacity_mw IS NOT NULL
+          AND out_map_code = ANY(\$3) AND in_map_code = ANY(\$3)
+        """, Any[DateTime(u), DateTime(u + Day(1)), zones])
+    links = Set{Tuple{String,String}}((String(r.s), String(r.d)) for r in eachrow(df) if r.s != r.d)
+    if Euphemia.Network.jao_atc_enabled()
+        zs = Set(zones)
+        for (a, b, _) in keys(Euphemia.Network.jao_maxbex(u))
+            (a in zs && b in zs && a != b) && push!(links, (a, b))
+        end
+    end
+    return length(links)
+end
+
+"""
+    network_incomplete(links_d, links_prev, jao_ok) -> Bool
+
+The NETWORK provisional rule (replay-1126 Q4): the delivery UTC day's network is incomplete at issue when
+JAO is not ready for it (`jao_day_ready`, per CCR) or it has fewer published links than the UTC day before.
+"""
+network_incomplete(links_d::Integer, links_prev::Integer, jao_ok::Bool) = !jao_ok || links_d < links_prev
+
+"""
+    network_state(day, w1) -> Dict (the "network" provisional record, with "incomplete")
+
+Published links of UTC `day` and UTC `day - 1`, and the JAO coverage of `day` (jao_day_coverage /
+jao_day_ready, the REQUIRE_JAO rule), as the store holds them at issue.
+"""
+function network_state(day::Date, w1::DateTime)
+    cov = try
+        jao_day_coverage(day, w1)
+    catch
+        Dict{String,Tuple{Int,Int}}()
+    end
+    jao_ok, jao_desc = jao_day_ready(cov, Dates.value(w1 - DateTime(day)) ÷ 3_600_000)
+    ld, lp = published_links(day, ZONES), published_links(day - Day(1), ZONES)
+    return Dict{String,Any}("reason" => "network", "utc_day" => string(day),
+                            "links" => ld, "links_prev_day" => lp, "jao_ready" => jao_ok, "jao" => jao_desc,
+                            "incomplete" => network_incomplete(ld, lp, jao_ok))
+end
+
+"Input modes of the live provisional twins `<base>+…` of the (market_date, lead_days) slice."
+function existing_provisional_modes(market_date::Date, lead_days::Int, base::String=INPUT_MODE)
+    df = Euphemia.sql2df_with_retry("""
+        SELECT DISTINCT input_mode AS m FROM simulations.forecast_prices
+        WHERE market_date = \$1 AND lead_days = \$2 AND input_mode LIKE \$3 AND is_retro = false
+    """, Any[market_date, lead_days, base * "+%"])
+    return sort(String.(df.m))
 end
 
 """
@@ -650,6 +742,10 @@ function write_forecast_duckdb!(market_date::Date, lead_days::Int, prediction_ma
                     "(a LIVE vintage exists; nothing written)")
             return 0
         end
+        # the provisional twins this live write drops (as the results DB holds them: the fill's seed + this run)
+        replaces = is_retro ? String[] : sort(String.(Euphemia._results_exec(
+            "SELECT DISTINCT input_mode AS m FROM $R.forecast_prices WHERE market_date = \$1 AND lead_days = \$2 " *
+            "AND input_mode LIKE \$3 AND is_retro = false", Any[market_date, lead_days, base * "+%"]).m))
         op = Euphemia.log_transfer_op!("forecast_slice", Dict(
             "market_date" => string(market_date), "lead_days" => lead_days, "input_mode" => input_mode,
             "zones" => zones, "is_retro" => is_retro, "reset_tag" => reset_tag,
@@ -659,6 +755,7 @@ function write_forecast_duckdb!(market_date::Date, lead_days::Int, prediction_ma
             "code_version" => CV, "clearing_mode" => CLEARING_MODE,
             # provisional slices (live): every live write drops the slice's provisional twins `<base>+…`
             "drop_provisional_of" => is_retro ? nothing : base,
+            "replaces" => replaces,   # read by bin/forecast_presence.jl (lead1.replaced → the postsim re-emission)
             "provisional" => provisional))
         x(sql, args=Any[]) = Euphemia._results_exec(sql, vcat(key, args))
         if plan == :alongside
@@ -1472,6 +1569,28 @@ function main()
                                                        res_present, atc_rows; min_load_hours=0)
             end
             day_mode = INPUT_MODE
+            # NETWORK (lead 1): an early run's slice is provisional while D's network is incomplete; the lead1
+            # profile writes plain. From the deadline on, the slice that exists is final.
+            if eligible && lead == 1 && !SKIP_CLEAR
+                final_now = now(UTC) >= provisional_deadline(day)
+                pmodes = existing_provisional_modes(day, lead, INPUT_MODE)
+                plain = FORCE_RERUN ? Set{String}() : existing_forecast_zones(day, lead, INPUT_MODE)
+                if final_now && !FORCE_RERUN && !isempty(pmodes) && isempty(plain)
+                    println("  ⏹  provisional slice $(join(pmodes, ", ")) is final: past the deadline " *
+                            "$(provisional_deadline(day)) UTC (the postsim overlay's gate) — not replaced")
+                    continue
+                elseif LEAD1_EARLY && !final_now && isempty(plain)
+                    net = network_state(day, w1)
+                    println("  🕸  network for UTC $day: $(net["links"]) published link(s) vs $(net["links_prev_day"]) " *
+                            "for UTC $(day - Day(1)); JAO $(net["jao_ready"] ? "ready" : "NOT ready") ($(net["jao"]))")
+                    if pop!(net, "incomplete")
+                        day_mode = provisional_mode(INPUT_MODE, ["network"])
+                        provisional = [net]
+                        println("  (input_mode=$day_mode: provisional until a lead1 slot writes the plain slice, " *
+                                "at the latest $(provisional_deadline(day)) UTC)")
+                    end
+                end
+            end
         else
             # CARRY (entsoe track, lead-1 day): zones short on a D-1 feed take its last
             # known value; the slice is provisional 'entsoe+carry' (see PROVISIONAL_REASONS).
@@ -1546,14 +1665,15 @@ function main()
                                             "live:$day_mode")
         Euphemia.reset_asof_audit!()
         # a carried day clears with its own cache: its UTC days are never shared with another day
-        day_cache = isempty(provisional) ? clear_cache :
+        carried = any(r -> r["reason"] == "carry", provisional)   # a network provisional clears as plain
+        day_cache = !carried ? clear_cache :
                     Dict{Date,Union{Nothing,Dict{String,Dict{DateTime,Float64}}}}()
         prev_hourly, curr_hourly = Euphemia.with_context(asof_ctx) do
             p = clear_utc_day!(day_cache, day - Day(1); scenario=day_scenario)
             c = p === nothing ? nothing : clear_utc_day!(day_cache, day; scenario=day_scenario)
             (p, c)
         end
-        isempty(provisional) || Euphemia.MeritOrderBook.clear_thermometer_overrides!()
+        carried && Euphemia.MeritOrderBook.clear_thermometer_overrides!()
         print_asof_audit(day, lead)
         prev_hourly === nothing && (println("  ❌ DAY $day: UTC day $(day - Day(1)) " *
                                             "clear unavailable — no prediction written"); continue)

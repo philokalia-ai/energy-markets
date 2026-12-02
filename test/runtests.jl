@@ -269,6 +269,10 @@ println()
         @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_carry_last.jl"))`)
     end
 
+    @testset "network provisional: the rule and the store-backed network state (own process: loads bin/daily_forecast.jl)" begin
+        @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_network_provisional.jl"))`)
+    end
+
     @testset "horizon_forecast on the DuckDB store + slice-wide transfer delete (own process)" begin
         @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_horizon_duckdb.jl"))`)
     end
