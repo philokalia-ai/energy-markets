@@ -5,7 +5,7 @@
 # The 06:30 UTC daily-forecast workflow publishes the pre-gate vintage (prices only). By 10:40 the
 # lead-1 weather-track sim of tomorrow is frozen, so this re-issues the overlay with the sim as a
 # known-future covariate (`--mode postsim`, issue_utc = the latest sim vintage made by the D-1
-# 10:00 UTC gate). It writes a separate vintage row set into simulations.tsfm_overlay; the
+# gate, 12:00 Brussels). It writes a separate vintage row set into simulations.tsfm_overlay; the
 # exporters serve the latest-issue vintage per zone-day, so this one wins once it is exported.
 #
 #   bin/emit_tsfm_refresh.sh                 # production: --delivery tomorrow --mode postsim --write

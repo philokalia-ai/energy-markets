@@ -167,7 +167,7 @@ Finality of a provisional lead-1 slice of market day `day`: the gate of the post
 (bin/emit_tsfm_overlay.py `gate_utc`, which uses only sim vintages made at or before it). From it on, the
 slice that exists is final: no run replaces a provisional slice, and an early run writes plain.
 """
-provisional_deadline(day::Date) = Euphemia.auction_gate_utc(day)   # fixed D-1 10:00 UTC, as gate_utc
+provisional_deadline(day::Date) = Euphemia.auction_gate_utc(day; rule=:auction_local)   # D-1 12:00 Brussels, as gate_utc
 "The provisional mode of `base` for `reasons` ('entsoe' + [\"carry\"] → 'entsoe+carry')."
 provisional_mode(base::AbstractString, reasons) = base * join("+" .* sort(unique(String.(reasons))))
 "`(base, reasons)` of an input mode: 'entsoe+carry' → (\"entsoe\", [\"carry\"]); a plain mode has no reasons."

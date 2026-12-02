@@ -53,8 +53,9 @@ include(joinpath(@__DIR__, "..", "bin", "daily_forecast.jl"))
     @test network_incomplete(84, 108, true) && network_incomplete(108, 108, false) && network_incomplete(3, 108, false)
     @test !network_incomplete(108, 108, true) && !network_incomplete(109, 108, true)
     @test LEAD1_EARLY && "network" in PROVISIONAL_REASONS && provisional_mode("weather", ["network"]) == "weather+network"
-    # finality = the postsim overlay's gate (bin/emit_tsfm_overlay.py gate_utc): D-1 10:00 UTC
-    @test provisional_deadline(D) == DateTime(2026, 11, 30, 10)
+    # finality = the postsim overlay's gate (bin/emit_tsfm_overlay.py gate_utc): D-1 12:00 Brussels
+    @test provisional_deadline(D) == DateTime(2026, 11, 30, 11)                 # winter: 11:00 UTC
+    @test provisional_deadline(Date(2026, 7, 15)) == DateTime(2026, 7, 14, 10)  # summer: 10:00 UTC
 end
 
 @testset "network state from the store: published links and JAO, before any fallback" begin
