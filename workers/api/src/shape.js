@@ -10,7 +10,7 @@ const MARKET_DAY_TZ = "Europe/Athens";
 // The two tracks of the global Predicted / As-announced lens (input_mode buckets:
 // "weather*" -> predicted, everything else -> announced).
 const TRACK_KEYS = ["predicted", "announced"];
-// The reference track's lead-1 modes: a plain day, or a provisional one ('entsoe+carry', …;
+// The reference track's lead-1 modes: a plain day, or a provisional one ('entsoe+model', …;
 // bin/daily_forecast.jl PROVISIONAL_REASONS).
 const isEntsoeDay = (m) => /^entsoe(\+|$)/.test(m || "");
 export function trackOfInputMode(m) {
@@ -126,7 +126,7 @@ export function shapeZone(rows, zone) {
     }
   }
   // Defensive re-sort (same comparator as the exporter): newest date first,
-  // then increasing lead, 'entsoe' (or its provisional day, e.g. 'entsoe+carry') before 'weather' within a lead.
+  // then increasing lead, 'entsoe' (or its provisional day, e.g. 'entsoe+model') before 'weather' within a lead.
   days.sort(function (a, b) {
     if (a.date !== b.date) return a.date < b.date ? 1 : -1;
     if (a.lead_days !== b.lead_days) return a.lead_days - b.lead_days;

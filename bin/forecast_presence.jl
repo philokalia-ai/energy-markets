@@ -12,9 +12,10 @@
 # records when this run wrote it (they live in its transfer op). `lead1.present` is what the dispatcher (ceres
 # em_forecast_loop.sh) acts on — "no data retry needed": the plain slice, or a provisional slice none of whose
 # reasons a data retry can fix (DATA_RETRY_REASONS):
-#   - carry (`entsoe+carry`: a zone's missing D-1 feed carried from its last known day): present stays false, so
-#     the dispatcher keeps re-pulling the D-1 feeds and retrying exactly as for a missing day; the provisional
-#     slice stands if they never arrive;
+#   - model (`entsoe+model`: a zone's missing D-1 feed filled with the weather model's prediction): present stays
+#     false, so the dispatcher keeps re-pulling the D-1 feeds and retrying exactly as for a missing day; the
+#     provisional slice stands if they never arrive (also `carry`, the reason of slices written before the model
+#     fill replaced the carry of the last known value);
 #   - network (`weather+network`: the morning slice cleared while the delivery day's network was incomplete):
 #     present is true. The lead1 profile's 08:55/09:55 slots (which pull JAO) write the plain slice; the
 #     dispatcher's re-pulls (ATC, load, wind/solar — not JAO) would only rewrite the provisional slice.
@@ -32,7 +33,7 @@ using DuckDB, DataFrames, Dates, JSON
 
 "Provisional reasons a data retry by the dispatcher (re-pulling the D-1 feeds) can fix; any other reason is owned
 by a later slot (network: the lead1 profile) and needs no retry."
-const DATA_RETRY_REASONS = ("carry",)
+const DATA_RETRY_REASONS = ("model", "carry")
 
 function parse_cli(argv)
     o = Dict{String,String}("profile" => "", "dispatch-id" => "")
@@ -145,7 +146,7 @@ function main()
                                  "source" => String(r.source)) for r in eachrow(df)])
     open(o["out"], "w") do io; JSON.print(io, out, 2); end
     nt = count(==("not_transferred"), df.source)
-    rtxt(r) = r["reason"] == "carry" ? "carry $(r["zone"]) $(r["feed"]) $(r["utc_day"])←$(r["from"])" :
+    rtxt(r) = r["reason"] == "model" ? "model $(r["zone"]) $(r["feed"]) $(r["utc_day"])" :
               r["reason"] == "network" ? "network UTC $(r["utc_day"]): $(r["links"])/$(r["links_prev_day"]) links, " *
                                          "JAO $(r["jao_ready"] ? "ready" : "not ready")" : String(r["reason"])
     cnote = provisional === nothing ? "" :

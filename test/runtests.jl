@@ -267,8 +267,8 @@ println()
         @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_forecast_presence.jl"))`)
     end
 
-    @testset "carry of the last known D-1 input: merge, plan, hooks (own process: loads bin/daily_forecast.jl)" begin
-        @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_carry_last.jl"))`)
+    @testset "model fill of a missing D-1 input: plan, hooks, thermometer (own process: loads bin/daily_forecast.jl)" begin
+        @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_model_fill.jl"))`)
     end
 
     @testset "network provisional: the rule and the store-backed network state (own process: loads bin/daily_forecast.jl)" begin

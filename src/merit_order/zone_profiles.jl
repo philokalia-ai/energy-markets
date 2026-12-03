@@ -1417,10 +1417,6 @@ Fields (see `create_merit_order_book`'s "Scenario hooks" docstring for the exact
   did NOT publish. A present TSO RES hour is never overridden; `nothing` (default)
   leaves the DB RES untouched (byte-identical). Used by the daily-forecast RES
   eligibility fill (`bin/daily_forecast.jl`).
-  Either hook may instead return a `CarriedSeries` (the entsoe track's carry of
-  the last known value): the zone's own earlier published values by time of
-  day, merged on the series' resolution into the slots the TSO did not publish
-  (see `CarriedSeries`).
 
 The `extra_orders` and `strategist` `ctx` both carry `ctx.zone`, so a single
 scenario object applied to a whole footprint can gate its edits on the zone
@@ -1439,31 +1435,6 @@ Base.@kwdef struct ZoneScenario
     # Market conduct plug-in (strategy/DESIGN-pluggable.md): how this zone's flexible supply is priced from cost.
     # `nothing` = the default `TranchesConduct()` (byte-identical to the code before the plug-in).
     conduct::Union{Nothing,MarketConduct} = nothing
-end
-
-"""
-    CarriedSeries(from, res_min, values)
-
-A zone's LAST KNOWN published D-1 series (day-ahead load, or wind/solar per production
-type), carried into a delivery day whose own publication is missing or short (the
-entsoe track's only missing-input path, `bin/daily_forecast.jl`). Returned by a
-`load_fill`/`res_fill` hook in place of a model dict.
-
-- `from`: the source UTC day (the most recent earlier day where the feed was complete).
-- `res_min`: series key → the source's resolution in minutes (load: key `""`; RES: the
-  production type, e.g. `"Solar"`, `"Wind Onshore"`).
-- `values`: series key → UTC time of day (slot start) → MW, one entry per source slot.
-
-The book merges it slot for slot by time of day into the slots the TSO did NOT publish
-(per production type for RES), on the target series' own resolution: a coarser source
-is replicated into the finer slots, a finer source is averaged into the coarser slots,
-and a series with no published row takes the source's resolution. A published slot is
-never overridden.
-"""
-struct CarriedSeries
-    from::Date
-    res_min::Dict{String,Int}
-    values::Dict{String,Dict{Time,Float64}}
 end
 
 """

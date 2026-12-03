@@ -877,91 +877,6 @@ function _merge_res_fill!(renewables::Vector{RenewablesGenerationForecast}, rfil
     return added
 end
 
-# ── Carry of the last known value (entsoe track, bin/daily_forecast.jl) ─────────
-# A `CarriedSeries` holds an earlier day's published values by UTC time of day at the
-# source's resolution. They are merged slot for slot into the slots the TSO did not
-# publish, on the target series' resolution (one per zone-day for load, one per
-# production type for RES — the readers normalise to that).
-
-"Source value for the target slot starting at `tod` and lasting `dst_min` minutes, or `nothing`."
-function _carried_value(vals::Dict{Time,Float64}, src_min::Int, tod::Time, dst_min::Int)
-    if src_min == dst_min
-        return get(vals, tod, nothing)
-    elseif src_min > dst_min   # coarser source: its slot containing `tod`, replicated (MW is a level)
-        m = (Dates.value(tod) ÷ 60_000_000_000) ÷ src_min * src_min
-        return get(vals, Time(0) + Minute(m), nothing)
-    else                       # finer source: the mean of its slots inside the target slot, all present
-        xs = Float64[]
-        for k in 0:(dst_min ÷ src_min - 1)
-            v = get(vals, tod + Minute(k * src_min), nothing)
-            v === nothing && return nothing
-            push!(xs, v)
-        end
-        return sum(xs) / length(xs)
-    end
-end
-
-_res_code(mins::Int) = "PT$(mins)M"
-
-"Slot starts of UTC `day` at `res_min` minutes."
-_day_slots(day::Date, res_min::Int) = collect(DateTime(day):Minute(res_min):(DateTime(day) + Day(1) - Minute(res_min)))
-
-"""
-    _merge_load_carry!(loads, c::CarriedSeries, zone, day) -> Int
-
-Add the carried load in the slots of `day` the TSO did not publish, on the series'
-resolution (the source's when the TSO published nothing). Returns the slots added.
-"""
-function _merge_load_carry!(loads::Vector{Load}, c::CarriedSeries, zone::AbstractString, day::Date)
-    vals = get(c.values, "", nothing)
-    vals === nothing && return 0
-    src_min = c.res_min[""]
-    code, res_min = isempty(loads) ? (_res_code(src_min), src_min) :
-                    _series_resolution(loads, l -> l.resolution_code)
-    covered = Set(l.timeslot for l in loads)
-    added = 0
-    for t in _day_slots(day, res_min)
-        ts = Dates.format(t, "yyyymmdd-HHMM")
-        ts in covered && continue
-        v = _carried_value(vals, src_min, Time(t), res_min)
-        v === nothing && continue
-        push!(loads, Load(ts, code, String(zone), v))
-        added += 1
-    end
-    added > 0 && sort!(loads; by=l -> l.timeslot)
-    return added
-end
-
-"""
-    _merge_res_carry!(renewables, c::CarriedSeries, zone, day) -> Int
-
-The RES twin of `_merge_load_carry!`, per production type: each carried type fills the
-slots of `day` where that type has no published row, on that type's series resolution
-(the source's when the TSO published none of it). Rows keep their production type, so
-the solar-regime gate and the cv32 corrections read them like published rows.
-"""
-function _merge_res_carry!(renewables::Vector{RenewablesGenerationForecast}, c::CarriedSeries,
-                           zone::AbstractString, day::Date)
-    added = 0
-    for ptype in sort!(collect(keys(c.values)))
-        vals = c.values[ptype]; src_min = c.res_min[ptype]
-        mine = [r for r in renewables if r.production_type == ptype]
-        code, res_min = isempty(mine) ? (_res_code(src_min), src_min) :
-                        _series_resolution(mine, r -> r.resolution_code)
-        covered = Set(r.date_time for r in mine)
-        for t in _day_slots(day, res_min)
-            ts = Dates.format(t, "yyyymmdd-HHMM")
-            ts in covered && continue
-            v = _carried_value(vals, src_min, Time(t), res_min)
-            v === nothing && continue
-            push!(renewables, RenewablesGenerationForecast(ts, code, String(zone), ptype, v))
-            added += 1
-        end
-    end
-    added > 0 && sort!(renewables; by=r -> (r.date_time, r.production_type))
-    return added
-end
-
 """
     _check_extra_families(members, zone, formed) -> nothing
 
@@ -1407,12 +1322,7 @@ function create_merit_order_book(
         # nothing is added. Filled slots are hourly ("60").
         if load_fill !== nothing
             filled = load_fill(bidding_zone, day)
-            if filled isa CarriedSeries
-                n_tso = length(loads)
-                added = _merge_load_carry!(loads, filled, bidding_zone, day)
-                added > 0 && println("  🧳 carry: $bidding_zone load added $added slot(s) from $(filled.from) " *
-                                     "(TSO published $n_tso slot(s))")
-            elseif filled !== nothing && !isempty(filled)
+            if filled !== nothing && !isempty(filled)
                 n_tso = length(loads)
                 added = _merge_load_fill!(loads, filled, bidding_zone)
                 added > 0 && println("  🩹 load-fill: $bidding_zone added $added model slot(s) " *
@@ -1438,12 +1348,7 @@ function create_merit_order_book(
         issued_solar = Dict{Int,Vector{Float64}}()
         if res_fill !== nothing
             rfilled = res_fill(bidding_zone, day)
-            if rfilled isa CarriedSeries
-                n_tso = length(renewables)
-                radded = _merge_res_carry!(renewables, rfilled, bidding_zone, day)
-                radded > 0 && println("  🧳 carry: $bidding_zone wind/solar added $radded row(s) from " *
-                                      "$(rfilled.from) (TSO published $n_tso row(s))")
-            elseif rfilled !== nothing && !isempty(rfilled)
+            if rfilled !== nothing && !isempty(rfilled)
                 n_tso = length(Set(r.date_time for r in renewables))
                 radded = _merge_res_fill!(renewables, rfilled, bidding_zone, issued_solar)
                 radded > 0 && println("  🩹 res-fill: $bidding_zone added $radded model row(s) " *

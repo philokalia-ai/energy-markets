@@ -89,8 +89,9 @@ cross-version duplicate exists, the slice with the smallest slice-level
 MIN(prediction_made_utc) is used (lowest code_version as tiebreaker).
 """
 function source_rows(P::Date)
-    # The lead-1 entsoe day: the plain 'entsoe' slice, else its provisional one ('entsoe+carry': a
-    # day forecast with a zone's last known D-1 input; bin/daily_forecast.jl PROVISIONAL_REASONS).
+    # The lead-1 entsoe day: the plain 'entsoe' slice, else its provisional one ('entsoe+model': a
+    # day forecast with a zone's missing D-1 input model-filled, or an older 'entsoe+carry';
+    # bin/daily_forecast.jl PROVISIONAL_REASONS).
     # A plain write deletes the provisional twins, so at most one exists; the plain one wins if both do.
     df = Euphemia.sql2df_with_retry("""
         WITH pick AS (
