@@ -26,11 +26,15 @@
 #       range is a null the instance served)
 #   weather_vintages_meta(key VARCHAR, value VARCHAR)   -- models, source URL
 #
-# The weather tape (EUPHEMIA_WEATHER_TAPE=<path>, written by daily-forecast.yml's runs): every
-# forecast-family answer the run got over HTTP, kept in this same layout at exit, so a later
-# re-run of that run (the daily shadow, bin/asof_replay.jl) is answered the very values it used:
-# EUPHEMIA_WEATHER_DUCKDB=<the tape>. Recording never fails the run; what it could not record
-# is logged, and the re-run then fails loudly on that request rather than fetch another vintage.
+# The weather tape: every daily_forecast.jl run keeps each forecast-family answer it got over
+# HTTP in this same layout, written at exit to weather-tape.duckdb next to its results DuckDB
+# (weather_tape_file; in daily-forecast.yml run-local/weather-tape.duckdb, uploaded as the
+# `weather-tape` artifact). A later re-run of that run (the daily shadow, bin/asof_replay.jl) is
+# answered the very values it used: EUPHEMIA_WEATHER_DUCKDB=<the tape>. A run answered from a
+# file (EUPHEMIA_WEATHER_DUCKDB) makes no HTTP request and so writes no tape. A tape already there
+# (an earlier attempt in the same run dir) is merged into, the later answer winning. Recording
+# never fails the run; what it could not record is logged, and the re-run then fails loudly on
+# that request rather than fetch another vintage.
 #
 # Included from weather_vintage.jl (itself included more than once): plain function
 # definitions and an isdefined-guarded global only, no consts.
@@ -239,9 +243,19 @@ function weather_vintages_schema!(con)
 end
 
 isdefined(@__MODULE__, :WEATHER_TAPE) || global WEATHER_TAPE = Dict{String,Any}()
+isdefined(@__MODULE__, :WEATHER_TAPE_PATH) || global WEATHER_TAPE_PATH = Ref("")
 
-"The EUPHEMIA_WEATHER_TAPE path, or \"\" (no tape)."
-weather_tape_path() = strip(get(ENV, "EUPHEMIA_WEATHER_TAPE", ""))
+"Where a run whose results DuckDB is `results_db` keeps its weather tape: the same directory."
+weather_tape_file(results_db::AbstractString) = joinpath(dirname(abspath(results_db)), "weather-tape.duckdb")
+
+"""
+    weather_tape_start!(path)
+
+Record this process's open-meteo forecast answers for the tape at `path` (bin/daily_forecast.jl
+main: weather_tape_file of its results DuckDB). Before it, nothing is recorded.
+"""
+weather_tape_start!(path::AbstractString) = (WEATHER_TAPE_PATH[] = String(path); nothing)
+weather_tape_path() = WEATHER_TAPE_PATH[]
 
 "The tape being recorded at `path` (created on first use, written at exit). Caller holds the lock."
 _weather_tape_entry(path::AbstractString) = get!(WEATHER_TAPE, String(path)) do
@@ -254,7 +268,7 @@ end
     weather_tape_record(url, body)
 
 Keep one HTTP answer of an open-meteo forecast-family request for the run's weather tape
-(EUPHEMIA_WEATHER_TAPE). No-op without a tape or for other URLs (the ERA5 archive). Never
+(weather_tape_start!). No-op before the tape is started or for other URLs (the ERA5 archive). Never
 throws: a body it cannot read is counted and logged at exit.
 """
 function weather_tape_record(url::AbstractString, body::AbstractString)
@@ -285,20 +299,31 @@ end
 """
     weather_tape_write(path) -> number of values written
 
-Write the recorded answers to `path` (replaced) in the EUPHEMIA_WEATHER_DUCKDB layout. Two
-answers for one cell, variable and hour keep the later one; how many disagreed is logged and
-kept in the meta table (`conflicts`), as are `unrecorded` answers. Never throws.
+Write the recorded answers to `path` in the EUPHEMIA_WEATHER_DUCKDB layout, merged into the tape
+already there (an earlier attempt in the same run dir; one transaction). Two answers for one
+cell, variable and hour keep the later one; how many disagreed is logged and kept in the meta
+table (`conflicts`, summed over the attempts), as are `unrecorded` answers. Never throws.
 """
 function weather_tape_write(path::AbstractString)
     t = lock(() -> pop!(WEATHER_TAPE, String(path), nothing), WEATHER_DUCKDB_LOCK)
     t === nothing && return 0
     try
         length(t["models"]) <= 1 || error("answers of several models: $(join(t["models"], ", "))")
-        isfile(path) && rm(path)
+        mkpath(dirname(abspath(path)))
         db = DuckDB.DB(String(path)); con = DBInterface.connect(db)
         try
             weather_vintages_schema!(con)
+            DBInterface.execute(con, "BEGIN TRANSACTION")
+            # what an earlier attempt kept: older than every answer of this one (seq 0)
+            meta = Dict(String(r[1]) => String(r[2]) for r in
+                        Tables_rows(DBInterface.execute(con, "SELECT key, value FROM weather_vintages_meta")))
+            haskey(meta, "models") && push!(t["models"], meta["models"])
+            length(t["models"]) <= 1 || error("answers of several models: $(join(t["models"], ", "))")
             DBInterface.execute(con, "CREATE TEMP TABLE tape (seq BIGINT, lat DOUBLE, lon DOUBLE, var VARCHAR, time_utc TIMESTAMP, value DOUBLE)")
+            DBInterface.execute(con, "INSERT INTO tape SELECT 0, lat, lon, var, time_utc, value FROM weather_vintages")
+            for tbl in ("weather_vintages", "weather_vintages_meta")
+                DBInterface.execute(con, "DELETE FROM $tbl")
+            end
             ap = DuckDB.Appender(con, "tape")
             seq = 0
             for r in t["rows"], i in eachindex(r.value)
@@ -314,17 +339,24 @@ function weather_tape_write(path::AbstractString)
                 foreach(x -> DuckDB.append(ap, x), c); DuckDB.end_row(ap)
             end
             DuckDB.close(ap)
+            DBInterface.execute(con, "CREATE TEMP TABLE cov AS SELECT DISTINCT * FROM weather_vintages_coverage")
+            DBInterface.execute(con, "DELETE FROM weather_vintages_coverage")
+            DBInterface.execute(con, "INSERT INTO weather_vintages_coverage SELECT * FROM cov")
             conflicts = Tables_rows(DBInterface.execute(con,
-                "SELECT count(*) FROM (SELECT 1 FROM tape GROUP BY lat, lon, var, time_utc HAVING min(value) <> max(value))"))[1][1]
+                "SELECT count(*) FROM (SELECT 1 FROM tape GROUP BY lat, lon, var, time_utc HAVING min(value) <> max(value))"))[1][1] +
+                parse(Int, get(meta, "conflicts", "0"))
+            unrecorded = t["unrecorded"] + parse(Int, get(meta, "unrecorded", "0"))
             DBInterface.execute(con, """INSERT INTO weather_vintages SELECT lat, lon, var, time_utc, arg_max(value, seq)
                 FROM tape GROUP BY ALL ORDER BY var, time_utc, lat, lon""")
             models = isempty(t["models"]) ? "gfs_seamless" : first(t["models"])
             for (k, v) in (("models", models), ("source", "weather tape"), ("conflicts", string(conflicts)),
-                           ("unrecorded", string(t["unrecorded"])))
+                           ("unrecorded", string(unrecorded)))
                 DBInterface.execute(con, "INSERT INTO weather_vintages_meta VALUES ('$k', '$v')")
             end
+            DBInterface.execute(con, "COMMIT")
             println("🌦 weather tape: $seq values from $(length(t["rows"])) answer(s) -> $path" *
-                    " (conflicting values: $conflicts, unrecorded answers: $(t["unrecorded"]))")
+                    (isempty(meta) ? "" : " (merged into the earlier attempt's)") *
+                    " (conflicting values: $conflicts, unrecorded answers: $unrecorded)")
             return seq
         finally
             DBInterface.close!(con); close(db)

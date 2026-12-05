@@ -1370,6 +1370,9 @@ function main()
     println("=" ^ 70)
 
     Euphemia.ensure_forecast_tables()
+    # every open-meteo answer this run gets over HTTP, kept next to its results DuckDB for the daily shadow's re-run
+    # (bin/weather_duckdb.jl; written at exit, none when the weather comes from a file)
+    weather_tape_start!(weather_tape_file(Euphemia.RESULTS_DB_PATH[]))
 
     # Pre-gate ATC fallback (enabler β2): the ~06:30 UTC run freezes tomorrow
     # BEFORE its Day-ahead ATC publishes, so the network build degrades to the

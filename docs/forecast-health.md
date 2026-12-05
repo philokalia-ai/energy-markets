@@ -54,9 +54,10 @@ by their publication time, the stored input corrections by `created_at`. SHADOW 
 published physics by more than max(€25, 25 % of the zone's mean settled price on D−1) on average over D, or one zone
 by more than €100.
 
-The weather is the live run's own. Every `daily-forecast.yml` run keeps the open-meteo answers it used
-(`EUPHEMIA_WEATHER_TAPE`, uploaded as the `weather-tape` artifact, 7 days), in the layout `EUPHEMIA_WEATHER_DUCKDB`
-answers from (`bin/weather_duckdb.jl`). The shadow finds the run that wrote the published slice (the gate's writer
+The weather is the live run's own. Every `daily_forecast.jl` run keeps the open-meteo answers it got over HTTP in
+`weather-tape.duckdb` next to its results DuckDB, in the layout `EUPHEMIA_WEATHER_DUCKDB` answers from
+(`bin/weather_duckdb.jl`; there is no switch, and a retry in the same run dir merges into the earlier attempt's tape);
+`daily-forecast.yml` uploads `run-local/weather-tape.duckdb` as the `weather-tape` artifact (7 days). The shadow finds the run that wrote the published slice (the gate's writer
 rule), takes its tape, and re-runs with open-meteo unreachable: the same requests get the same values, and a request
 the live run did not make fails the re-run rather than read another vintage. Without the tape a re-run a night later
 reads a newer GFS run than the live one did, and Germany near scarcity moves by hundreds of euros on that alone

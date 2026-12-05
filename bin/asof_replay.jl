@@ -19,10 +19,10 @@
 #   The caller sets the run profile's environment (bin/forecast_profile_env.sh). Writes only --results (a run-local
 #   results DuckDB, as the workflow's), a throwaway overlay in --work and, with --prices-csv, the lead-1 prices it
 #   wrote (zone, date_time_utc, price_eur_mwh; bin/forecast_health.py --shadow). The extract is attached READ_ONLY.
-#   EUPHEMIA_WEATHER_DUCKDB: the weather tape of the run being re-run (daily-forecast.yml keeps every open-meteo answer
-#   it used, EUPHEMIA_WEATHER_TAPE; bin/weather_duckdb.jl), so the re-run reads the very weather the live run read and
-#   a drift is the network, outages or load inputs, never a newer weather vintage. A request the live run did not
-#   make fails loudly.
+#   EUPHEMIA_WEATHER_DUCKDB: the weather tape of the run being re-run (every daily_forecast.jl run keeps the open-meteo
+#   answers it used next to its results DuckDB; bin/weather_duckdb.jl), so the re-run reads the very weather the live
+#   run read and a drift is the network, outages or load inputs, never a newer weather vintage. A request the live
+#   run did not make fails loudly. Answered from that file, the re-run makes no HTTP request and keeps no tape itself.
 using DuckDB, Dates
 
 """
