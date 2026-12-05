@@ -216,3 +216,63 @@ end
     GC.gc()
     rm(dir; recursive=true, force=true)
 end
+
+@testset "weather tape: the live run's answers, replayed" begin
+    dir = mktempdir()
+    tape = joinpath(dir, "weather-tape.duckdb")
+    body = wxt_body()
+    base = "http://open-meteo.weather.svc.cluster.local/v1/forecast"
+    sfx = "_previous_day1"
+    res_vars = ["wind_speed_100m", "shortwave_radiation"] .* sfx
+    ml_vars = ["wind_speed_100m", "shortwave_radiation", "cloud_cover", "surface_pressure"] .* sfx
+    load_vars = ["temperature_2m", "shortwave_radiation"] .* sfx
+    withenv("EUPHEMIA_WEATHER_TAPE" => tape, "EUPHEMIA_WEATHER_DUCKDB" => nothing) do
+        weather_tape_record(url(base, WXT_CELLS, res_vars), body)
+        weather_tape_record(url(base, WXT_CELLS, ml_vars), body)
+        weather_tape_record(url(base, WXT_CELLS[2:3], load_vars; d0="2026-09-14"), body |> b -> begin
+            j = JSON.parse(b); JSON.json([Dict("latitude" => l["latitude"], "longitude" => l["longitude"],
+                "hourly" => Dict(k => v[25:48] for (k, v) in l["hourly"])) for l in j[2:3]])
+        end)
+        weather_tape_record(replace(url(base, WXT_CELLS, res_vars), "/v1/forecast" => "/v1/archive"), body)  # not taped
+        weather_tape_record(url(base, WXT_CELLS, res_vars; d0="2026-09-20", d1="2026-09-20"), "{}")         # unreadable
+        @test weather_tape_write(tape) == 3 * 2 * 48 - 4 + 3 * 4 * 48 - 9 + 2 * 2 * 24
+        @test weather_tape_write(tape) == 0                       # written once (the atexit hook is then a no-op)
+    end
+    meta = let db = DuckDB.DB(tape; readonly=true), con = DBInterface.connect(db)
+        m = Dict(String(r[1]) => String(r[2]) for r in Tables_rows(DBInterface.execute(con, "SELECT * FROM weather_vintages_meta")))
+        DBInterface.close!(con); DuckDB.close(db); m
+    end
+    @test meta["models"] == "gfs_seamless" && meta["conflicts"] == "0" && meta["unrecorded"] == "1"
+    withenv("EUPHEMIA_WEATHER_DUCKDB" => tape) do
+        # the re-run's identical requests get the bodies the live run parsed
+        @test parse_openmeteo_response(weather_duckdb_answer(url(base, WXT_CELLS, res_vars)), WXT_CELLS; var_suffix=sfx) ==
+              parse_openmeteo_response(body, WXT_CELLS; var_suffix=sfx)
+        @test parse_ml_res_response(weather_duckdb_answer(url(base, WXT_CELLS, ml_vars)), WXT_CELLS, sfx) ==
+              parse_ml_res_response(body, WXT_CELLS, sfx)
+        a = parse_load_weather_response(weather_duckdb_answer(url(base, WXT_CELLS[2:3], load_vars; d0="2026-09-14")),
+                                        WXT_CELLS[2:3]; var_suffix=sfx)
+        b = parse_load_weather_response(body, WXT_CELLS; var_suffix=sfx)
+        @test all(c -> a[c] == Dict(h => v for (h, v) in b[c] if Date(h) == Date(2026, 9, 14)), WXT_CELLS[2:3])
+        # a request the live run never made fails loudly (never another vintage)
+        @test_throws ErrorException weather_duckdb_answer(url(base, WXT_CELLS[1:1], load_vars))
+        @test_throws ErrorException weather_duckdb_answer(url(base, WXT_CELLS, res_vars; d0="2026-09-20", d1="2026-09-20"))
+    end
+    # two answers that disagree: the later one is kept and the disagreement counted
+    one = JSON.parse(body)[1]
+    two = deepcopy(one); two["hourly"][res_vars[1]][1] = 1.0e9
+    withenv("EUPHEMIA_WEATHER_TAPE" => tape) do
+        weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(one))
+        weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(two))
+        @test weather_tape_write(tape) == 2 * (2 * 48)
+    end
+    let db = DuckDB.DB(tape; readonly=true), con = DBInterface.connect(db)
+        @test only(only(DBInterface.execute(con, "SELECT value FROM weather_vintages_meta WHERE key = 'conflicts'"))) == "1"
+        @test only(only(DBInterface.execute(con, "SELECT max(value) FROM weather_vintages"))) == 1.0e9
+        DBInterface.close!(con); DuckDB.close(db)
+    end
+    # no tape configured: nothing recorded, nothing written
+    withenv("EUPHEMIA_WEATHER_TAPE" => nothing) do
+        weather_tape_record(url(base, WXT_CELLS, res_vars), body)
+        @test isempty(WEATHER_TAPE)
+    end
+end
