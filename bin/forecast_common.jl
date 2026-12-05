@@ -244,23 +244,23 @@ end
 """
     eligibility_verdict(zones, load_hours_by_zone, res_zones_required,
                         res_zones_present, atc_rows;
-                        min_load_hours=20, load_carry_zones=Set{String}(),
-                        res_carry_zones=Set{String}())
+                        min_load_hours=20, load_model_zones=Set{String}(),
+                        res_model_zones=Set{String}())
         -> (eligible::Bool, reason::String)
 
 Pure eligibility gate for one candidate market day. A day is eligible iff
 1. EVERY footprint zone has ≥ `min_load_hours` hourly-equivalent rows of
    day-ahead load forecast (`load_hours_by_zone`: zone → distinct hours), OR the
-   zone is in `load_carry_zones` (it carries its last known load — the
-   `bin/daily_forecast.jl` carry; a zone is only added there when an earlier day
-   to carry from exists, so a carried zone is genuinely covered);
+   zone is in `load_model_zones` (its missing load is filled with the weather
+   model's prediction — the `bin/daily_forecast.jl` MODEL FILL; a zone is only
+   added there when the model covers every missing UTC day, so it is genuinely covered);
 2. every zone REQUIRED to have wind/solar (`res_zones_required`: in `bin/daily_forecast.jl`, those with
    one on any of the last 7 realized days) also has one for this day (`res_zones_present`), OR
-   the zone is in `res_carry_zones` (it carries its last known wind/solar);
+   the zone is in `res_model_zones` (its wind/solar is model-filled);
 3. offered implicit ATC rows exist for the day (`atc_rows` > 0).
 
 Never degrades on ATC. A short LOAD or missing RES zone only passes when it is
-carried — a zone with no earlier day to carry from keeps the day ineligible.
+model-filled — a zone the model cannot cover keeps the day ineligible.
 """
 function eligibility_verdict(zones::Vector{String},
                              load_hours_by_zone::AbstractDict{String,<:Integer},
@@ -268,30 +268,30 @@ function eligibility_verdict(zones::Vector{String},
                              res_zones_present::AbstractSet{String},
                              atc_rows::Integer;
                              min_load_hours::Integer=20,
-                             load_carry_zones::AbstractSet{String}=Set{String}(),
-                             res_carry_zones::AbstractSet{String}=Set{String}())
+                             load_model_zones::AbstractSet{String}=Set{String}(),
+                             res_model_zones::AbstractSet{String}=Set{String}())
     missing_load = [z for z in zones
-                    if get(load_hours_by_zone, z, 0) < min_load_hours && !(z in load_carry_zones)]
+                    if get(load_hours_by_zone, z, 0) < min_load_hours && !(z in load_model_zones)]
     if !isempty(missing_load)
-        return (false, "load forecast missing/short (<$(min_load_hours)h) and no earlier day " *
-                       "to carry for $(length(missing_load)) zone(s): $(join(missing_load, ","))")
+        return (false, "load forecast missing/short (<$(min_load_hours)h) and no model prediction " *
+                       "to fill it for $(length(missing_load)) zone(s): $(join(missing_load, ","))")
     end
-    missing_res = sort(collect(setdiff(res_zones_required, union(res_zones_present, res_carry_zones))))
+    missing_res = sort(collect(setdiff(res_zones_required, union(res_zones_present, res_model_zones))))
     if !isempty(missing_res)
-        return (false, "wind/solar forecast missing and no earlier day to carry for " *
+        return (false, "wind/solar forecast missing and no model prediction to fill it for " *
                        "zone(s) required to have one (it had one in the last 7 realized days): " *
                        "$(join(missing_res, ","))")
     end
     lc = sort([z for z in zones if get(load_hours_by_zone, z, 0) < min_load_hours])
-    rc = sort(collect(intersect(res_zones_required, res_carry_zones)))
+    rc = sort(collect(intersect(res_zones_required, res_model_zones)))
     notes = String[]
-    isempty(lc) || push!(notes, "load carried: $(join(lc, ","))")
-    isempty(rc) || push!(notes, "wind/solar carried: $(join(rc, ","))")
-    carry_note = isempty(notes) ? "" : " (" * join(notes, "; ") * ")"
+    isempty(lc) || push!(notes, "load model-filled: $(join(lc, ","))")
+    isempty(rc) || push!(notes, "wind/solar model-filled: $(join(rc, ","))")
+    fill_note = isempty(notes) ? "" : " (" * join(notes, "; ") * ")"
     if atc_rows <= 0
         return (false, "no offered ATC (implicit) rows for the day")
     end
-    return (true, "all $(length(zones)) zones have load + RES coverage$carry_note, " *
+    return (true, "all $(length(zones)) zones have load + RES coverage$fill_note, " *
                   "wind/solar required of $(length(res_zones_required)) zones, ATC present ($atc_rows rows)")
 end
 

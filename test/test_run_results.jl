@@ -124,31 +124,33 @@ qslice(md, zones, p) = Dict(z => Dict(h => p for h in qhours(md)) for z in zones
         @test all(fp("market_date = \$1", Any[md4]).resolution_code .== "PT60M")
     end
 
-    @testset "PROVISIONAL (carry): replaced whole by a later write; a plain write drops it" begin
+    @testset "PROVISIONAL (model): replaced whole by a later write; a plain write drops it" begin
         md5 = md + Day(5)
-        rec = [Dict{String,Any}("reason" => "carry", "zone" => "RS", "feed" => "load", "utc_day" => string(md5),
-                                "from" => string(md5 - Day(2)))]
+        rec = [Dict{String,Any}("reason" => "model", "zone" => "RS", "feed" => "load", "utc_day" => string(md5))]
         live(mode) = fp("market_date = \$1 AND lead_days = 1 AND input_mode = \$2", Any[md5, mode])
-        @test write_forecast!(md5, 1, pm, slice(md5, ["GR", "BG"], 50.0), "entsoe+carry"; provisional=rec) == 48
+        @test write_forecast!(md5, 1, pm, slice(md5, ["GR", "BG"], 50.0), "entsoe+model"; provisional=rec) == 48
         p = JSON.parse(ops().params[end])
-        @test p["input_mode"] == "entsoe+carry" && p["drop_provisional_of"] == "entsoe"
+        @test p["input_mode"] == "entsoe+model" && p["drop_provisional_of"] == "entsoe"
         @test p["provisional"] == rec
-        # a later run that still carries rewrites the provisional slice WHOLE (BG not written → gone)
-        @test write_forecast!(md5, 1, pm, slice(md5, ["GR"], 51.0), "entsoe+carry"; provisional=rec) == 24
-        @test sort(unique(live("entsoe+carry").bidding_zone)) == ["GR"] && all(live("entsoe+carry").price_eur_mwh .== 51.0)
-        # the real feed arrives: the plain slice is written and the carried day goes
+        # a later run that is still short rewrites the provisional slice WHOLE (BG not written → gone)
+        @test write_forecast!(md5, 1, pm, slice(md5, ["GR"], 51.0), "entsoe+model"; provisional=rec) == 24
+        @test sort(unique(live("entsoe+model").bidding_zone)) == ["GR"] && all(live("entsoe+model").price_eur_mwh .== 51.0)
+        # the real feed arrives: the plain slice is written and the model-filled day goes
         @test write_forecast!(md5, 1, pm, slice(md5, ["GR", "BG"], 60.0), "entsoe") == 48
-        @test nrow(live("entsoe+carry")) == 0 && nrow(live("entsoe")) == 48
+        @test nrow(live("entsoe+model")) == 0 && nrow(live("entsoe")) == 48
         p = JSON.parse(ops().params[end])
         @test p["drop_provisional_of"] == "entsoe" && isempty(p["provisional"])
         # a provisional slice needs records for exactly its reasons, a known reason, and is never retro
-        @test_throws ArgumentError write_forecast!(md5, 1, pm, slice(md5, ["GR"], 1.0), "entsoe+carry")
+        @test_throws ArgumentError write_forecast!(md5, 1, pm, slice(md5, ["GR"], 1.0), "entsoe+model")
         @test_throws ArgumentError write_forecast!(md5, 1, pm, slice(md5, ["GR"], 1.0), "entsoe+loadfill";
                                                    provisional=[Dict{String,Any}("reason" => "loadfill")])
+        # the carry of the last known value is gone: no run writes 'entsoe+carry' any more
         @test_throws ArgumentError write_forecast!(md5, 1, pm, slice(md5, ["GR"], 1.0), "entsoe+carry";
+                                                   provisional=[Dict{String,Any}("reason" => "carry")])
+        @test_throws ArgumentError write_forecast!(md5, 1, pm, slice(md5, ["GR"], 1.0), "entsoe+model";
                                                    provisional=rec, is_retro=true, reset_tag="t9")
-        @test provisional_mode("entsoe", ["carry"]) == "entsoe+carry" && split_mode("entsoe+carry") == ("entsoe", ["carry"])
-        @test !is_provisional("entsoe") && !is_provisional("entsoe_persist") && is_provisional("weather+carry")
+        @test provisional_mode("entsoe", ["model"]) == "entsoe+model" && split_mode("entsoe+model") == ("entsoe", ["model"])
+        @test !is_provisional("entsoe") && !is_provisional("entsoe_persist") && is_provisional("weather+network")
     end
 
     @testset "PROVISIONAL (network): the plain write records the provisional modes it replaces" begin

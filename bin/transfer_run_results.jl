@@ -16,7 +16,7 @@
 #                          + slice DELETE; then INSERT … SELECT from the stage. An op with delete_scope
 #                          "slice" (horizon_forecast.jl's persistence leads) clears the whole slice instead of
 #                          the written zones, as its LibPQ write did; a "drop_provisional_of" BASE (a live
-#                          daily-forecast write) also deletes the slice's provisional twins BASE+… ('entsoe+carry',
+#                          daily-forecast write) also deletes the slice's provisional twins BASE+… ('entsoe+model',
 #                          'weather+network'); a provisional op writes nothing while the plain BASE slice is live
 #                          (a provisional never lands over a plain one). Every row carries the writer's
 #                          resolution_code (PT60M / PT15M); the column is added first when Postgres lacks it
@@ -197,7 +197,7 @@ function plpgsql_forecast_slice(op_id, p, st)
                    "AND bidding_zone = ANY($(lit_text_array(zones)));")
     end
     # every live daily-forecast write drops the slice's provisional twins `<base>+…` (bin/daily_forecast.jl
-    # PROVISIONAL_REASONS, e.g. 'entsoe+carry'): a later provisional write replaces the earlier one whole, a plain
+    # PROVISIONAL_REASONS, e.g. 'entsoe+model'): a later provisional write replaces the earlier one whole, a plain
     # write supersedes it
     base = get(p, "drop_provisional_of", nothing)
     if !is_retro && base !== nothing
