@@ -238,7 +238,9 @@ function _openmeteo_get(url::String)
             Downloads.download(url, buf;
                 headers=["User-Agent" => OPENMETEO_USER_AGENT],
                 timeout=120)
-            return String(take!(buf))
+            body = String(take!(buf))
+            weather_tape_record(url, body)   # EUPHEMIA_WEATHER_TAPE (bin/weather_duckdb.jl)
+            return body
         catch e
             last_err = e
             attempt == OPENMETEO_RETRIES && break

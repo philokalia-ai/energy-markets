@@ -84,47 +84,7 @@ weather_vintage_url(base, cells, vars, d0::Date, d1::Date, models) =
     "&start_date=" * Dates.format(d0, "yyyy-mm-dd") *
     "&end_date=" * Dates.format(d1, "yyyy-mm-dd") * "&timezone=UTC"
 
-"""
-    weather_vintage_rows(body, cells, vars, hours) -> (lat, lon, var, time_utc, value, n_null)
-
-Long rows of one open-meteo answer (non-null values only, as the JSON's Float64) and the
-number of null cell-var-hours. Errors when the answer's shape or hours differ from the
-request. Pure.
-"""
-function weather_vintage_rows(body::AbstractString, cells, vars, hours)
-    parsed = JSON.parse(String(body))
-    locs = parsed isa AbstractVector ? parsed : [parsed]
-    length(locs) == length(cells) || error("open-meteo returned $(length(locs)) locations for $(length(cells)) cells")
-    lat = Float64[]; lon = Float64[]; var = String[]; t = DateTime[]; val = Float64[]
-    nnull = 0
-    for (c, loc) in zip(cells, locs)
-        hb = loc["hourly"]
-        times = [DateTime(String(s), dateformat"yyyy-mm-ddTHH:MM") for s in hb["time"]]
-        times == hours || error("open-meteo answered hours $(first(times))..$(last(times)) for $(first(hours))..$(last(hours))")
-        for v in vars
-            arr = get(hb, v, nothing)
-            arr === nothing && error("open-meteo answer lacks variable $v")
-            for (i, h) in enumerate(hours)
-                x = arr[i]
-                if x === nothing
-                    nnull += 1
-                else
-                    push!(lat, c[1]); push!(lon, c[2]); push!(var, v); push!(t, h); push!(val, Float64(x))
-                end
-            end
-        end
-    end
-    return (lat=lat, lon=lon, var=var, time_utc=t, value=val, n_null=nnull)
-end
-
-function weather_vintages_schema!(con)
-    for s in ("CREATE TABLE IF NOT EXISTS weather_vintages (lat DOUBLE, lon DOUBLE, var VARCHAR, time_utc TIMESTAMP, value DOUBLE)",
-              "CREATE TABLE IF NOT EXISTS weather_vintages_coverage (lat DOUBLE, lon DOUBLE, var VARCHAR, start_date DATE, end_date DATE)",
-              "CREATE TABLE IF NOT EXISTS weather_vintages_meta (key VARCHAR, value VARCHAR)",
-              "CREATE TABLE IF NOT EXISTS weather_vintages_chunks (start_date DATE, end_date DATE, lag INTEGER, n_cells INTEGER, n_cellvars INTEGER, n_values BIGINT, n_null BIGINT, source VARCHAR, finished_at TIMESTAMP)")
-        DBInterface.execute(con, s)
-    end
-end
+# weather_vintage_rows, weather_vintages_schema!: bin/weather_duckdb.jl (shared with the live run's weather tape)
 
 """
     write_weather_chunk!(con, d0, d1, lag, sfx_vars, rows, cellvars; source, models)

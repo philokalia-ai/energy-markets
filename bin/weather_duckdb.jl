@@ -26,10 +26,16 @@
 #       range is a null the instance served)
 #   weather_vintages_meta(key VARCHAR, value VARCHAR)   -- models, source URL
 #
+# The weather tape (EUPHEMIA_WEATHER_TAPE=<path>, written by daily-forecast.yml's runs): every
+# forecast-family answer the run got over HTTP, kept in this same layout at exit, so a later
+# re-run of that run (the daily shadow, bin/asof_replay.jl) is answered the very values it used:
+# EUPHEMIA_WEATHER_DUCKDB=<the tape>. Recording never fails the run; what it could not record
+# is logged, and the re-run then fails loudly on that request rather than fetch another vintage.
+#
 # Included from weather_vintage.jl (itself included more than once): plain function
 # definitions and an isdefined-guarded global only, no consts.
 
-using Dates, DuckDB   # `using DuckDB` also brings DBInterface into scope
+using Dates, DuckDB, JSON   # `using DuckDB` also brings DBInterface into scope
 
 "The EUPHEMIA_WEATHER_DUCKDB path, or \"\" (HTTP)."
 weather_duckdb_path() = strip(get(ENV, "EUPHEMIA_WEATHER_DUCKDB", ""))
@@ -187,5 +193,144 @@ function weather_duckdb_answer(url::AbstractString)
         empty_ = Dict{DateTime,Float64}()
         synthesize_openmeteo_json(req.latstr, req.lonstr, req.hourly, hours,
             (k, v, h) -> get(get(vals, (cells[k][1], cells[k][2], v), empty_), h, nothing))
+    end
+end
+
+"""
+    weather_vintage_rows(body, cells, vars, hours) -> (lat, lon, var, time_utc, value, n_null)
+
+Long rows of one open-meteo answer (non-null values only, as the JSON's Float64) and the
+number of null cell-var-hours. Errors when the answer's shape or hours differ from the
+request. Pure.
+"""
+function weather_vintage_rows(body::AbstractString, cells, vars, hours)
+    parsed = JSON.parse(String(body))
+    locs = parsed isa AbstractVector ? parsed : [parsed]
+    length(locs) == length(cells) || error("open-meteo returned $(length(locs)) locations for $(length(cells)) cells")
+    lat = Float64[]; lon = Float64[]; var = String[]; t = DateTime[]; val = Float64[]
+    nnull = 0
+    for (c, loc) in zip(cells, locs)
+        hb = loc["hourly"]
+        times = [DateTime(String(s), dateformat"yyyy-mm-ddTHH:MM") for s in hb["time"]]
+        times == hours || error("open-meteo answered hours $(first(times))..$(last(times)) for $(first(hours))..$(last(hours))")
+        for v in vars
+            arr = get(hb, v, nothing)
+            arr === nothing && error("open-meteo answer lacks variable $v")
+            for (i, h) in enumerate(hours)
+                x = arr[i]
+                if x === nothing
+                    nnull += 1
+                else
+                    push!(lat, c[1]); push!(lon, c[2]); push!(var, v); push!(t, h); push!(val, Float64(x))
+                end
+            end
+        end
+    end
+    return (lat=lat, lon=lon, var=var, time_utc=t, value=val, n_null=nnull)
+end
+
+function weather_vintages_schema!(con)
+    for s in ("CREATE TABLE IF NOT EXISTS weather_vintages (lat DOUBLE, lon DOUBLE, var VARCHAR, time_utc TIMESTAMP, value DOUBLE)",
+              "CREATE TABLE IF NOT EXISTS weather_vintages_coverage (lat DOUBLE, lon DOUBLE, var VARCHAR, start_date DATE, end_date DATE)",
+              "CREATE TABLE IF NOT EXISTS weather_vintages_meta (key VARCHAR, value VARCHAR)",
+              "CREATE TABLE IF NOT EXISTS weather_vintages_chunks (start_date DATE, end_date DATE, lag INTEGER, n_cells INTEGER, n_cellvars INTEGER, n_values BIGINT, n_null BIGINT, source VARCHAR, finished_at TIMESTAMP)")
+        DBInterface.execute(con, s)
+    end
+end
+
+isdefined(@__MODULE__, :WEATHER_TAPE) || global WEATHER_TAPE = Dict{String,Any}()
+
+"The EUPHEMIA_WEATHER_TAPE path, or \"\" (no tape)."
+weather_tape_path() = strip(get(ENV, "EUPHEMIA_WEATHER_TAPE", ""))
+
+"The tape being recorded at `path` (created on first use, written at exit). Caller holds the lock."
+_weather_tape_entry(path::AbstractString) = get!(WEATHER_TAPE, String(path)) do
+    atexit(() -> weather_tape_write(String(path)))
+    Dict{String,Any}("rows" => Any[], "coverage" => Tuple{Float64,Float64,String,Date,Date}[],
+                     "models" => Set{String}(), "unrecorded" => 0)
+end
+
+"""
+    weather_tape_record(url, body)
+
+Keep one HTTP answer of an open-meteo forecast-family request for the run's weather tape
+(EUPHEMIA_WEATHER_TAPE). No-op without a tape or for other URLs (the ERA5 archive). Never
+throws: a body it cannot read is counted and logged at exit.
+"""
+function weather_tape_record(url::AbstractString, body::AbstractString)
+    path = weather_tape_path()
+    isempty(path) && return nothing
+    try
+        req = parse_openmeteo_request(url)
+        is_openmeteo_forecast_request(req) || return nothing
+        req.timezone in ("UTC", "GMT") || error("timezone $(req.timezone)")
+        d0, d1 = Date(req.start_date), Date(req.end_date)
+        rows = weather_vintage_rows(body, collect(zip(req.lats, req.lons)), req.hourly,
+                                    collect(DateTime(d0):Hour(1):DateTime(d1) + Hour(23)))
+        lock(WEATHER_DUCKDB_LOCK) do
+            t = _weather_tape_entry(path)
+            push!(t["rows"], rows)
+            for (la, lo) in zip(req.lats, req.lons), v in req.hourly
+                push!(t["coverage"], (la, lo, v, d0, d1))
+            end
+            isempty(req.models) || push!(t["models"], req.models)
+        end
+    catch e
+        lock(() -> _weather_tape_entry(path)["unrecorded"] += 1, WEATHER_DUCKDB_LOCK)
+        @warn "weather tape: answer not recorded ($url)" exception=e
+    end
+    return nothing
+end
+
+"""
+    weather_tape_write(path) -> number of values written
+
+Write the recorded answers to `path` (replaced) in the EUPHEMIA_WEATHER_DUCKDB layout. Two
+answers for one cell, variable and hour keep the later one; how many disagreed is logged and
+kept in the meta table (`conflicts`), as are `unrecorded` answers. Never throws.
+"""
+function weather_tape_write(path::AbstractString)
+    t = lock(() -> pop!(WEATHER_TAPE, String(path), nothing), WEATHER_DUCKDB_LOCK)
+    t === nothing && return 0
+    try
+        length(t["models"]) <= 1 || error("answers of several models: $(join(t["models"], ", "))")
+        isfile(path) && rm(path)
+        db = DuckDB.DB(String(path)); con = DBInterface.connect(db)
+        try
+            weather_vintages_schema!(con)
+            DBInterface.execute(con, "CREATE TEMP TABLE tape (seq BIGINT, lat DOUBLE, lon DOUBLE, var VARCHAR, time_utc TIMESTAMP, value DOUBLE)")
+            ap = DuckDB.Appender(con, "tape")
+            seq = 0
+            for r in t["rows"], i in eachindex(r.value)
+                seq += 1
+                for x in (seq, r.lat[i], r.lon[i], r.var[i], r.time_utc[i], r.value[i])
+                    DuckDB.append(ap, x)
+                end
+                DuckDB.end_row(ap)
+            end
+            DuckDB.close(ap)
+            ap = DuckDB.Appender(con, "weather_vintages_coverage")
+            for c in unique(t["coverage"])
+                foreach(x -> DuckDB.append(ap, x), c); DuckDB.end_row(ap)
+            end
+            DuckDB.close(ap)
+            conflicts = Tables_rows(DBInterface.execute(con,
+                "SELECT count(*) FROM (SELECT 1 FROM tape GROUP BY lat, lon, var, time_utc HAVING min(value) <> max(value))"))[1][1]
+            DBInterface.execute(con, """INSERT INTO weather_vintages SELECT lat, lon, var, time_utc, arg_max(value, seq)
+                FROM tape GROUP BY ALL ORDER BY var, time_utc, lat, lon""")
+            models = isempty(t["models"]) ? "gfs_seamless" : first(t["models"])
+            for (k, v) in (("models", models), ("source", "weather tape"), ("conflicts", string(conflicts)),
+                           ("unrecorded", string(t["unrecorded"])))
+                DBInterface.execute(con, "INSERT INTO weather_vintages_meta VALUES ('$k', '$v')")
+            end
+            println("🌦 weather tape: $seq values from $(length(t["rows"])) answer(s) -> $path" *
+                    " (conflicting values: $conflicts, unrecorded answers: $(t["unrecorded"]))")
+            return seq
+        finally
+            DBInterface.close!(con); close(db)
+        end
+    catch e
+        @warn "weather tape: not written ($path)" exception=e
+        return 0
     end
 end
