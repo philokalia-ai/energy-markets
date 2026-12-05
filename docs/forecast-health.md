@@ -71,9 +71,9 @@ as not cross-checked.
 
 ARC scale set `energy-markets-k8s` (infra `applications/arc-runners-energy-markets.yaml`): at most 4 runner pods, each
 requesting 6 Gi (limit 96 Gi). The shadow takes one pod.
-- Memory: a product re-run peaked at 3.4–3.6 GB resident (6 runs), the reference re-run at 3.3 GB (4 Julia threads),
+- Memory: a product re-run peaked at 3.4–3.6 GB resident (7 runs), the reference re-run at 3.3 GB (4 Julia threads),
   inside the 6 Gi request. The two re-runs are sequential.
-- Time: 5.1 min (product) and 3.9 min (reference) on 4 cores once compiled, measured offline on the weather the run
+- Time: 5.1–5.6 min (product) and 3.9 min (reference) on 4 cores once compiled, measured offline on the weather the run
   read from a file, as the tape is read; with checkout, setup and precompile from the cached depot, expect 20–40
   minutes for the job. Each re-run step is bounded at 45 minutes and the job at 110.
 - The 06:30 and 08:30 slots: the shadow starts after the 02:00 extract refresh and refuses to start after 04:30 UTC,
