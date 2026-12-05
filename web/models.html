@@ -60,23 +60,24 @@
   <h1>The forecast: Timestral + physics</h1>
   <p class="lede">Every chart shows two models. The <strong>forecast</strong> is Timestral + physics:
   a time-series foundation model that reads the settled price history and our physics clear of
-  the delivery day. The <strong>physics clear (cv45)</strong> is the competitive counterfactual
+  the delivery day. The <strong>physics clear (cv46)</strong> is the competitive counterfactual
   itself: a re-clearing of the 39-zone European day-ahead market from fundamentals. The forecast
   is the best point prediction we have; the physics is the benchmark the market is measured
-  against. Headline: <strong>rMAE 0.578 vs the D-1 naive</strong> over two years of the live
-  configuration (details below).</p>
+  against. Live, the forecast scores <strong><span data-live-score></span></strong>. In a
+  two-year backtest of the same configuration (16 Nov 2024 – 15 Nov 2026) it scored rMAE 0.578
+  (details below).</p>
 
   <h2>The models on the charts</h2>
   <h3>Timestral + physics: the forecast</h3>
   <p>Mistral's pretrained Timestral-209M, used zero-shot. Its inputs are the settled day-ahead
   prices up to the start of the delivery day, plus our frozen lead-1 physics clear of that day as
-  a known-future input (the latest vintage made by 10:00 UTC on D−1). It gives a median and a
+  a known-future input (the latest vintage made before the D−1 auction gate). It gives a median and a
   q10–q90 band per hour. It is hourly: on a day the physics clears in 15-minute periods it reads
   the clear's hourly means, and the charts draw it as an hourly step under the 15-minute physics.
   It is not trained on our data, but it reads settled prices: a
   prediction, never part of the counterfactual. If the physics-conditioned issue is missing for
   a day, the chart shows that day's 06:30 UTC prices-only issue.</p>
-  <h3>Physics (cv45): the counterfactual</h3>
+  <h3>Physics (cv46): the counterfactual</h3>
   <p>The competitive clearing of all 39 zones from ex-ante fundamentals: the per-unit fleet at
   short-run marginal cost (gas on the TTF gross-calorific basis, daily EUA carbon), reservoir
   hydro at its water value, the D-1 load and RES forecasts, and the coupled network (offered ATC;
@@ -93,13 +94,18 @@
   (the settled price of the same hour one day earlier), on the same hours; below 1 beats it.
   Scored against the SDAC day-ahead price, lead 1.</p>
   <ul>
-    <li><strong>The live configuration: rMAE 0.578.</strong> Timestral conditioned on the
+    <li><strong>Live:</strong> <span data-live-score></span>. This is what the site has
+    published, scored as each day settles, and it updates with every data publish. The window
+    starts at the freeze because the current physics (cv46) and the Timestral + physics issue
+    both started on 24 November 2026: it is the product as now built. The pooled number is a
+    ratio of sums over every zone's hours; per-zone scores are on the scoreboard.</li>
+    <li><strong>Backtest, two years: rMAE 0.578.</strong> Timestral conditioned on the
     weather-track lead-1 physics (our own 06:30 weather inputs, as the site's forecast uses), Athens
     market days 2024-11-16 → 2026-11-15: 718 days × 39 zones, 671,328 hours on which every compared
     model has a value (12 days have no physics run). MAE 14.5 €/MWh against a naive MAE of 25.0,
     bias −0.8; by region from 0.530 (Nordic) to 0.662 (Italy). The physics in this backtest is
     cv44.</li>
-    <li><strong>With physics on the TSOs' D-1 inputs: rMAE 0.555.</strong> Timestral conditioned on
+    <li><strong>Backtest, with physics on the TSOs' D-1 inputs: rMAE 0.555.</strong> Timestral conditioned on
     the cv45 record physics (ENTSO-E D-1 load and RES forecasts at their latest revision, a
     gate-time information set), same window: 729 days × 39 zones, 679,848 common hours.</li>
   </ul>
@@ -126,8 +132,9 @@
   <h2>Timing and inputs</h2>
   <ul>
     <li>The forecast uses settled prices strictly before the delivery day and a physics vintage
-    made by 10:00 UTC on D−1. It reaches the site after the auction gate, so it is a forecast on
-    pre-gate inputs, not a pre-gate publication.</li>
+    made before the D−1 auction gate. It reaches the site after the gate (when: the
+    <a href="./about.html#daily-schedule">daily schedule</a>), so it is a forecast on pre-gate
+    inputs, not a pre-gate publication.</li>
     <li>The physics forecasts are frozen when made and never revised. Their calibrated
     characteristics are frozen too: any change gets a new code version and restarts the
     scoreboard's “since freeze” window, the only clean out-of-sample physics record.</li>
@@ -139,5 +146,6 @@
   <p class="lede" style="font-size:0.95rem">Production wiring and backtest code:
   <a href="https://github.com/philokalia-ai/energy-markets/blob/main/docs/experiments/tsfm-2026-11/overlay.md">the Timestral overlay notes</a>.</p>
 </article>
+<script src="./live-score.js"></script>
 </body>
 </html>

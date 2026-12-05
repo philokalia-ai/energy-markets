@@ -42,8 +42,8 @@
     bookHour: 12,          // hour index selected in the order-book view
     window: "all",
     res: "h60",            // scoreboard resolution: "h60" (hourly, default) | "q15" (native 15-min)
-    naive: "auto",
-    sort: { lead: null, metric: "mae", dir: 1 }, // dir 1 = best first
+    naive: "epf",          // scoreboard naive: "epf" (weekday rule) | "d1" | "d7" | "off"
+    sort: { metric: "mae", dir: 1 }, // dir 1 = best first
     hoverIdx: null,
     track: "predicted",    // fixed: the site shows the weather (predicted-input) track only
   };
@@ -409,7 +409,7 @@
       var zd = order[i] && state.zoneCache[order[i]];
       if (!zd || !zd.days) continue;
       var hit = null;
-      freshestByDate(trackDays(zd)).forEach(function (d) { if (!hit && d.date === date) hit = d; });
+      oneDayPerDate(trackDays(zd)).forEach(function (d) { if (!hit && d.date === date) hit = d; });
       if (hit) return hit;
     }
     return null;
@@ -1096,16 +1096,11 @@
     return zoneData.days.filter(function (d) { return trackOfMode(dayInputMode(d)) === state.track; });
   }
 
-  // Collapse the lead/D-n dimension: the single freshest (lowest-lead) entry per
-  // delivery date. Every forecast uses the latest admissible weather, so the
-  // freshest lead is the best ex-ante estimate and deeper leads are noise.
-  // Returns newest date first.
-  function freshestByDate(days) {
+  // One entry per delivery date (the API publishes lead 1 only; the first entry of a date wins),
+  // newest date first.
+  function oneDayPerDate(days) {
     var byDate = {};
-    days.forEach(function (d) {
-      var cur = byDate[d.date];
-      if (!cur || d.lead_days < cur.lead_days) byDate[d.date] = d;
-    });
+    days.forEach(function (d) { if (!byDate[d.date]) byDate[d.date] = d; });
     return Object.keys(byDate).sort().reverse().map(function (k) { return byDate[k]; });
   }
 
@@ -1302,7 +1297,7 @@
   }
   function tsfmIssueText(day) {
     var mode = isCombined(day) ? "Timestral + physics: settled prices + the frozen lead-1 physics clear" : "Timestral 06:30 UTC issue, settled prices only";
-    var at = day.tsfm_issue_utc ? " · issued " + day.tsfm_issue_utc.replace("T", " ").replace(":00Z", " UTC") : "";
+    var at = day.tsfm_issue_utc ? " · inputs as of " + day.tsfm_issue_utc.replace("T", " ").replace(":00Z", " UTC") : "";
     return mode + at;
   }
   function riskBadge(day) {
@@ -1737,7 +1732,7 @@
       if (ev.key === "ArrowRight") { showIdx((state.hoverIdx === null ? 12 * sph : state.hoverIdx) + 1); ev.preventDefault(); }
     });
 
-    var stx = settleState(day, lastSettledDate(freshestByDate(trackDays(state.zoneCache[state.zone]))));
+    var stx = settleState(day, lastSettledDate(oneDayPerDate(trackDays(state.zoneCache[state.zone]))));
     if (stx !== "settled") {
       wrap.appendChild(el("p", "pending-note",
         stx === "forecast" ? "Forecast only — this day's auction has not cleared yet."
@@ -1751,8 +1746,8 @@
     var zoneData = state.zoneCache[state.zone];
     if (!zoneData) return;
 
-    // Leads collapsed to the freshest forecast per date. Newest day first.
-    var days = freshestByDate(trackDays(zoneData));
+    // One forecast per date. Newest day first.
+    var days = oneDayPerDate(trackDays(zoneData));
     if (!days.length) {
       $("day-list").textContent = "";
       $("chart-title").textContent = state.zone + " — forecast pending";
@@ -1906,16 +1901,16 @@
     return out;
   }
 
-  // The ribbon around "now": the freshest forecast per delivery date, settled
+  // The ribbon around "now": the forecast per delivery date, settled
   // days left of the seam (actual overlaid, per-day physics MAE·bias), days whose
   // auction has not cleared right of it. The frontier is the day after the latest
   // date carrying any settled hour, so a past day with a missing actual reads
-  // "no actual" instead of shifting the window. Leads collapsed.
+  // "no actual" instead of shifting the window.
   function horizonDays(zoneData) {
-    var asc = freshestByDate(trackDays(zoneData)).slice().reverse();   // oldest -> newest
+    var asc = oneDayPerDate(trackDays(zoneData)).slice().reverse();   // oldest -> newest
     if (!asc.length) return [];
     var narrow = chartVBW() < 600;
-    var past = narrow ? 3 : 6, future = narrow ? 2 : 3;
+    var past = narrow ? 3 : 6, future = 1;   // lead 1: at most tomorrow is not yet settled
     var lastDate = lastSettledDate(asc);
     var frontier = asc.length;
     for (var i = 0; i < asc.length; i++) {
@@ -1946,9 +1941,10 @@
     var futureN = days.length - pastN;
     var hasT = days.some(function (d) { return hasVals(d.tsfm); });
     $("hz-sub").textContent =
-      "Settled price on the " + pastN + " cleared days, forecast alone on the next " + futureN +
+      "Settled price on the " + pastN + " cleared day" + (pastN === 1 ? "" : "s") +
+      (futureN ? ", forecast alone on the next day" : "") +
       " · captions: MAE (€/MWh) of the named forecast" +
-      (hasT ? " · Timestral is issued 06:30 UTC for the next day" : "") + " · Athens hours";
+      " · Athens hours";
 
     var C = chartColors();
     var items = [];
@@ -2631,8 +2627,7 @@
       var lx = mapX(f.properties.lx), ly = mapY(f.properties.ly);
       function showTip() {
         tooltip.textContent = "";
-        tooltip.appendChild(el("div", "tt-head", zn + " · " + dayLabel(day.date) +
-          (z && z.lead ? " · D-" + z.lead : "")));
+        tooltip.appendChild(el("div", "tt-head", zn + " · " + dayLabel(day.date)));
         var rows = [];
         if (z) {
           rows.push(["forecast", z.sim]);
@@ -3564,10 +3559,11 @@
 
   // ---------- scoreboard ----------
 
-  // Scoreboard scores on the weather track (the payload also carries entsoe* rows).
+  // Scoreboard scores on the weather track (the payload also carries entsoe* rows), lead 1 (the
+  // API publishes no other lead).
   function trackScores() {
     return state.scoreboard.scores.filter(function (s) {
-      return trackOfMode(s.input_mode) === state.track;
+      return trackOfMode(s.input_mode) === state.track && s.lead_days === 1;
     });
   }
 
@@ -3576,7 +3572,7 @@
   // on 2026-11-21), so these days are the only out-of-sample physics record.
   // Change FREEZE_LABEL together with FREEZE_CODE_VERSION / FREEZE_DATE there.
   var FREEZE_WINDOW = "since_freeze";
-  var FREEZE_LABEL = "since freeze (cv46, 2026-11-24) — the only out-of-sample physics record";
+  var FREEZE_LABEL = "Live since the freeze (cv46, 2026-11-24): the only out-of-sample physics record";
   var FREEZE_MIN_DAYS = 14;
   // Below FREEZE_MIN_DAYS scored days a since-freeze cohort shows "insufficient data":
   // its metrics are blanked (so it never ranks).
@@ -3594,7 +3590,7 @@
   // cv44 characteristics were calibrated on overlapping data. Never pooled into the
   // live windows; shown only here.
   var BACKFILL_WINDOW = "backfilled";
-  var BACKFILL_LABEL = "backfilled (reconstructed, cv44; in-sample — calibration overlaps)";
+  var BACKFILL_LABEL = "Backfilled, not live (reconstructed, cv44; in-sample: calibration overlaps)";
   function backfillNoteText(scores) {
     var nd = 0, made = null;
     scores.forEach(function (s) {
@@ -3636,18 +3632,12 @@
     return wins;
   }
 
-  function scoreboardLeads() {
-    var seen = {};
-    trackScores().forEach(function (s) { seen[s.lead_days] = true; });
-    return Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
-  }
-
   function renderWindowSelect() {
     var sel = $("window-select");
     sel.textContent = "";
     scoreboardWindows().forEach(function (w) {
-      var o = el("option", null, w === "all" ? "All days" : w === FREEZE_WINDOW ? FREEZE_LABEL :
-        w === BACKFILL_WINDOW ? BACKFILL_LABEL : w);
+      var o = el("option", null, w === "all" ? "Live: all days" : w === FREEZE_WINDOW ? FREEZE_LABEL :
+        w === BACKFILL_WINDOW ? BACKFILL_LABEL : "Live: " + w);
       o.value = w;
       sel.appendChild(o);
     });
@@ -3669,8 +3659,7 @@
   // The export (bin/naive_baselines.jl) carries, per board cohort, naive MAEs and
   // rMAE pooled over the cohort's paired hours: d1 = same hour yesterday, d7 = same
   // hour last week, epf = the epftoolbox weekday rule (d7 on Sat/Sun/Mon, d1
-  // otherwise). D-1 prices are known at issue only for lead D-1, so leads D-2..D-7
-  // carry d7 only. rMAE = model MAE / naive MAE on the SAME hours (a ratio of sums).
+  // otherwise). rMAE = model MAE / naive MAE on the SAME hours (a ratio of sums).
   var NAIVE_LABEL = {
     d1: "D-1 naive (same hour yesterday)",
     d7: "D-7 naive (same hour, same weekday last week)",
@@ -3679,22 +3668,15 @@
   // The naive shown for one score entry under the current selector, or null.
   function naiveFor(s) {
     if (!s || s.n_naive === undefined || state.naive === "off") return null;
-    var kind = state.naive === "auto" ? (s.lead_days <= 1 ? "epf" : "d7") : state.naive;
-    var mae = s["mae_naive_" + kind];
-    if (mae === undefined) return { kind: kind, mae: null, rmae: null, n: s.n_naive, unavailable: true };
-    return { kind: kind, mae: mae, rmae: s["rmae_" + kind], n: s.n_naive, paired: s.mae_paired };
-  }
-  function naiveUnavailableTitle(nb, s) {
-    return NAIVE_LABEL[nb.kind] + ": not available at lead D-" + s.lead_days +
-      " (D-1 prices are not yet settled when that forecast is issued; only the D-7 naive is fair here).";
+    var kind = state.naive;
+    return { kind: kind, mae: s["mae_naive_" + kind], rmae: s["rmae_" + kind], n: s.n_naive, paired: s.mae_paired };
   }
   function naiveMaeCell(td, s) {
     var nb = naiveFor(s);
     if (!nb || nb.mae === null || nb.mae === undefined) {
       td.textContent = "—";
       td.className = ((td.className || "") + " null").trim();
-      if (nb && nb.unavailable) td.title = naiveUnavailableTitle(nb, s);
-      else if (nb) td.title = "No paired hours for the naive in this window.";
+      if (nb) td.title = "No paired hours for the naive in this window.";
       return;
     }
     td.textContent = fmt(nb.mae, 1);
@@ -3707,8 +3689,7 @@
     if (!nb || nb.rmae === null || nb.rmae === undefined) {
       td.textContent = "—";
       td.className = ((td.className || "") + " null").trim();
-      if (nb && nb.unavailable) td.title = naiveUnavailableTitle(nb, s);
-      else if (nb && nb.mae === 0) td.title = "rMAE undefined: the naive error is zero.";
+      if (nb && nb.mae === 0) td.title = "rMAE undefined: the naive error is zero.";
       return;
     }
     var beats = nb.rmae < 1;
@@ -3722,12 +3703,12 @@
       " on this window. Not a test of statistical significance.";
   }
 
-  // Timestral board fields (bin/tsfm_backfill_scores.jl), lead 1 only. Live windows: the published
+  // Timestral board fields (bin/tsfm_backfill_scores.jl). Live windows: the published
   // Timestral vintage per zone-day (the line the charts draw), scored on its median hours with a
   // settled price and every naive; tsfm_n_days_postsim of those days were the Timestral + physics
   // issue, the rest the 06:30 prices-only issue. rMAE against the board's naive on the same hours.
   function tsfmNaiveKind(s) {
-    return state.naive === "auto" || state.naive === "off" ? (s.lead_days <= 1 ? "epf" : "d7") : state.naive;
+    return state.naive === "off" ? "epf" : state.naive;
   }
   function tsfmMaeCell(td, s) {
     if (s.tsfm_mae === null || s.tsfm_mae === undefined) {
@@ -3765,7 +3746,6 @@
       table.appendChild(tbody0);
       return;
     }
-    var leads = scoreboardLeads();
     // Resolution: the hourly board (default) or the native 15-min board. The two
     // are NEVER mixed in one ranking — in 15-min mode every cell and sort
     // use only the q15 fields, and zone-days without native PT15M
@@ -3786,9 +3766,8 @@
     var resLabel = q15 ? "15-min " : "";
     var scores = atFreezeWindow(atRes(tracked.filter(function (s) { return s.window === state.window; })));
     renderWindowNote(scores);
-    var byKey = {};
-    scores.forEach(function (s) { byKey[s.zone + "|" + s.lead_days] = s; });
-    if (state.sort.lead === null || leads.indexOf(state.sort.lead) === -1) state.sort.lead = leads[0];
+    var byZone = {};
+    scores.forEach(function (s) { byZone[s.zone] = s; });
 
     var METRICS = [["corr", "corr"], ["mae", "MAE"], ["bias", "bias"]];
     // Naive baseline columns (#431): only when the export carries the naive fields
@@ -3800,14 +3779,13 @@
     var naiveOn = hasNaive && state.naive !== "off";
     if (naiveOn) METRICS = METRICS.concat([["naive", "naive"], ["rmae", "rMAE"]]);
     if (!naiveOn && (state.sort.metric === "naive" || state.sort.metric === "rmae")) {
-      state.sort = { lead: state.sort.lead, metric: "mae", dir: 1 };
+      state.sort = { metric: "mae", dir: 1 };
     }
-    // Timestral columns: hourly board, lead D-1 only (Timestral is a lead-1 forecast), when exported.
+    // Timestral columns: hourly board, when exported.
     var tsfmOn = !q15 && scores.some(function (s) { return s.tsfm_mae !== undefined; });
-    var TSFM_METRICS = [["tsfm", "Timestral MAE"], ["tsfm_rmae", "Timestral rMAE"]];
-    var metricsFor = function (l) { return tsfmOn && l === 1 ? METRICS.concat(TSFM_METRICS) : METRICS; };
-    if ((state.sort.metric === "tsfm" || state.sort.metric === "tsfm_rmae") && (!tsfmOn || state.sort.lead !== 1)) {
-      state.sort = { lead: state.sort.lead, metric: "mae", dir: 1 };
+    if (tsfmOn) METRICS = METRICS.concat([["tsfm", "Timestral MAE"], ["tsfm_rmae", "Timestral rMAE"]]);
+    if ((state.sort.metric === "tsfm" || state.sort.metric === "tsfm_rmae") && !tsfmOn) {
+      state.sort = { metric: "mae", dir: 1 };
     }
 
     // header
@@ -3816,30 +3794,26 @@
     var thZone = el("th", null, "Zone");
     thZone.rowSpan = 2;
     tr1.appendChild(thZone);
-    leads.forEach(function (l) {
-      var th = el("th", "group lead-sep", (q15 ? "15-min · " : "") + "Lead D-" + l);
-      th.colSpan = metricsFor(l).length;
-      tr1.appendChild(th);
-    });
+    var thGroup = el("th", "group lead-sep", (q15 ? "15-min · " : "") + "Next day (lead D-1)");
+    thGroup.colSpan = METRICS.length;
+    tr1.appendChild(thGroup);
     thead.appendChild(tr1);
     var tr2 = el("tr");
-    leads.forEach(function (l) {
-      metricsFor(l).forEach(function (mdef, mi) {
-        var isSorted = state.sort.lead === l && state.sort.metric === mdef[0];
-        var th = el("th", "sortable" + (mi === 0 ? " lead-sep" : "") + (isSorted ? " sorted" : ""),
-          mdef[1] + (isSorted ? (state.sort.dir === 1 ? " ↓" : " ↑") : ""));
-        th.setAttribute("role", "button");
-        th.title = "Sort by " + resLabel + mdef[1] + " (lead D-" + l + ")";
-        th.addEventListener("click", function () {
-          if (state.sort.lead === l && state.sort.metric === mdef[0]) {
-            state.sort.dir = -state.sort.dir;
-          } else {
-            state.sort = { lead: l, metric: mdef[0], dir: 1 };
-          }
-          renderScoreboard();
-        });
-        tr2.appendChild(th);
+    METRICS.forEach(function (mdef, mi) {
+      var isSorted = state.sort.metric === mdef[0];
+      var th = el("th", "sortable" + (mi === 0 ? " lead-sep" : "") + (isSorted ? " sorted" : ""),
+        mdef[1] + (isSorted ? (state.sort.dir === 1 ? " ↓" : " ↑") : ""));
+      th.setAttribute("role", "button");
+      th.title = "Sort by " + resLabel + mdef[1];
+      th.addEventListener("click", function () {
+        if (state.sort.metric === mdef[0]) {
+          state.sort.dir = -state.sort.dir;
+        } else {
+          state.sort = { metric: mdef[0], dir: 1 };
+        }
+        renderScoreboard();
       });
+      tr2.appendChild(th);
     });
     thead.appendChild(tr2);
     table.appendChild(thead);
@@ -3847,7 +3821,7 @@
     // rows: sort zones, GR pinned first
     var zones = state.scoreboard.zones.slice();
     function sortVal(z) {
-      var s = byKey[z + "|" + state.sort.lead];
+      var s = byZone[z];
       if (!s) return Infinity;
       var m = state.sort.metric;
       if (m === "corr") return s.corr === null ? Infinity : -s.corr; // higher corr = better
@@ -3875,53 +3849,51 @@
       var tr = el("tr", z === "GR" ? "pinned" : null);
       var tdz = el("td", "zone-cell", z);
       tr.appendChild(tdz);
-      leads.forEach(function (l) {
-        var s = byKey[z + "|" + l];
-        metricsFor(l).forEach(function (mdef, mi) {
-          var td = el("td", mi === 0 ? "lead-sep" : null);
-          if (!s) {
-            td.textContent = "—";
-            td.className = ((td.className || "") + " null").trim();
-          } else if (s.insufficient) {
-            td.textContent = mdef[0] === "mae" ? "insufficient data" : "—";
-            td.className = ((td.className || "") + " null").trim();
-            td.title = "Since the freeze: " + s.n_days + " scored day" + (s.n_days === 1 ? "" : "s") +
-              " (numbers are shown from " + FREEZE_MIN_DAYS + ").";
-          } else if (mdef[0] === "corr") {
-            var cls = corrClass(s.corr);
-            if (cls) {
-              var dot = el("span", "dot dot-" + cls);
-              dot.setAttribute("aria-hidden", "true");
-              td.appendChild(dot);
-              td.title = resLabel + "corr " + fmt(s.corr, 2) + " (" +
-                (cls === "good" ? "good" : cls === "weak" ? "weak" : "moderate") +
-                ") · n=" + s.n_days + " days";
-            }
-            td.appendChild(document.createTextNode(fmt(s.corr, 2)));
-          } else if (mdef[0] === "mae") {
-            td.appendChild(document.createTextNode(fmt(s.mae, 1)));
-            td.title = q15
-              ? "15-min MAE " + fmt(s.mae, 2) + " €/MWh: the physics clear at its own resolution (its quarter-hour " +
-                "prices, or an hourly price on its 4 quarters) vs native PT15M SDAC prices · n=" + s.n_days +
-                " days with native quarter-hour prices.\n" +
-                "Shape floor " + fmt(s.shape, 2) + " €/MWh: how far quarter-hour prices moved around their " +
-                "hour's mean (mean |quarter − hour mean|), measured after the fact. A diagnostic of " +
-                "intra-hour movement, not a part of the MAE (MAE does not split additively)."
-              : "MAE " + fmt(s.mae, 2) + " €/MWh · n=" + s.n_days + " days";
-          } else if (mdef[0] === "naive") {
-            naiveMaeCell(td, s);
-          } else if (mdef[0] === "rmae") {
-            naiveRmaeCell(td, s);
-          } else if (mdef[0] === "tsfm") {
-            tsfmMaeCell(td, s);
-          } else if (mdef[0] === "tsfm_rmae") {
-            tsfmRmaeCell(td, s);
-          } else {
-            td.textContent = (s.bias > 0 ? "+" : "") + fmt(s.bias, 1);
-            td.title = resLabel + "bias " + fmt(s.bias, 2) + " €/MWh · n=" + s.n_days + " days";
+      var s = byZone[z];
+      METRICS.forEach(function (mdef, mi) {
+        var td = el("td", mi === 0 ? "lead-sep" : null);
+        if (!s) {
+          td.textContent = "—";
+          td.className = ((td.className || "") + " null").trim();
+        } else if (s.insufficient) {
+          td.textContent = mdef[0] === "mae" ? "insufficient data" : "—";
+          td.className = ((td.className || "") + " null").trim();
+          td.title = "Since the freeze: " + s.n_days + " scored day" + (s.n_days === 1 ? "" : "s") +
+            " (numbers are shown from " + FREEZE_MIN_DAYS + ").";
+        } else if (mdef[0] === "corr") {
+          var cls = corrClass(s.corr);
+          if (cls) {
+            var dot = el("span", "dot dot-" + cls);
+            dot.setAttribute("aria-hidden", "true");
+            td.appendChild(dot);
+            td.title = resLabel + "corr " + fmt(s.corr, 2) + " (" +
+              (cls === "good" ? "good" : cls === "weak" ? "weak" : "moderate") +
+              ") · n=" + s.n_days + " days";
           }
-          tr.appendChild(td);
-        });
+          td.appendChild(document.createTextNode(fmt(s.corr, 2)));
+        } else if (mdef[0] === "mae") {
+          td.appendChild(document.createTextNode(fmt(s.mae, 1)));
+          td.title = q15
+            ? "15-min MAE " + fmt(s.mae, 2) + " €/MWh: the physics clear at its own resolution (its quarter-hour " +
+              "prices, or an hourly price on its 4 quarters) vs native PT15M SDAC prices · n=" + s.n_days +
+              " days with native quarter-hour prices.\n" +
+              "Shape floor " + fmt(s.shape, 2) + " €/MWh: how far quarter-hour prices moved around their " +
+              "hour's mean (mean |quarter − hour mean|), measured after the fact. A diagnostic of " +
+              "intra-hour movement, not a part of the MAE (MAE does not split additively)."
+            : "MAE " + fmt(s.mae, 2) + " €/MWh · n=" + s.n_days + " days";
+        } else if (mdef[0] === "naive") {
+          naiveMaeCell(td, s);
+        } else if (mdef[0] === "rmae") {
+          naiveRmaeCell(td, s);
+        } else if (mdef[0] === "tsfm") {
+          tsfmMaeCell(td, s);
+        } else if (mdef[0] === "tsfm_rmae") {
+          tsfmRmaeCell(td, s);
+        } else {
+          td.textContent = (s.bias > 0 ? "+" : "") + fmt(s.bias, 1);
+          td.title = resLabel + "bias " + fmt(s.bias, 2) + " €/MWh · n=" + s.n_days + " days";
+        }
+        tr.appendChild(td);
       });
       tbody.appendChild(tr);
     });
@@ -4122,7 +4094,7 @@
   function neighborPriceAt(zone, tsIso) {
     var zd = state.zoneCache[zone];
     if (!zd) return null;
-    var days = freshestByDate(trackDays(zd));
+    var days = oneDayPerDate(trackDays(zd));
     var day = null;
     days.forEach(function (d) { if (!day && d.date === state.bookDay) day = d; });
     if (!day) return null;
@@ -4201,7 +4173,7 @@
       .then(function () {
         if (state.view === "book" && state.bookDay === date) {
           var zoneData = state.zoneCache[state.zone];
-          var days = zoneData ? freshestByDate(trackDays(zoneData)) : [];
+          var days = zoneData ? oneDayPerDate(trackDays(zoneData)) : [];
           var fday = null;
           days.forEach(function (d) { if (!fday && d.date === date) fday = d; });
           var book = state.bookCache[state.zone + "|" + date];
@@ -4262,9 +4234,9 @@
     // if it isn't served the popover shows its honest no-decompose path.
     loadMethodology().catch(function () {});
 
-    // Day options: the freshest ex-ante (weather) days — the recent window that
+    // Day options: the ex-ante (weather) days — the recent window that
     // also has captured books synced to the data plane.
-    var days = freshestByDate(trackDays(zoneData));
+    var days = oneDayPerDate(trackDays(zoneData));
     var btns = $("book-daybtns");
     btns.textContent = "";
     if (!days.length) {
@@ -6176,7 +6148,7 @@
     if (!zoneData || !zoneData.days) return null;
     var day = null;
     zoneData.days.forEach(function (d) {
-      if (d.date === dateStr && (!day || d.lead_days < day.lead_days)) day = d;
+      if (d.date === dateStr && !day) day = d;
     });
     return day;
   }
@@ -6561,7 +6533,7 @@
       stopBookPlay();
       state.bookHour = +ev.target.value;
       var zoneData = state.zoneCache[state.zone];
-      var days = zoneData ? freshestByDate(trackDays(zoneData)) : [];
+      var days = zoneData ? oneDayPerDate(trackDays(zoneData)) : [];
       var fday = null;
       days.forEach(function (d) { if (!fday && d.date === state.bookDay) fday = d; });
       var book = state.bookCache[state.zone + "|" + state.bookDay];
@@ -6575,7 +6547,7 @@
       $("book-play").textContent = "❚❚ Pause";
       bookPlayTimer = setInterval(function () {
         var zoneData = state.zoneCache[state.zone];
-        var days = zoneData ? freshestByDate(trackDays(zoneData)) : [];
+        var days = zoneData ? oneDayPerDate(trackDays(zoneData)) : [];
         var fday = null;
         days.forEach(function (d) { if (!fday && d.date === state.bookDay) fday = d; });
         var book = state.bookCache[state.zone + "|" + state.bookDay];
@@ -6603,7 +6575,7 @@
       $("naive-select").value = state.naive;
       $("naive-select").addEventListener("change", function (ev) {
         var v = ev.target.value;
-        state.naive = (v === "d7" || v === "d1" || v === "off") ? v : "auto";
+        state.naive = (v === "d7" || v === "d1" || v === "off") ? v : "epf";
         renderScoreboard();
       });
     }
@@ -6736,7 +6708,6 @@
       trackOfMode: trackOfMode,
       trackDays: trackDays,
       trackScores: trackScores,
-      scoreboardLeads: scoreboardLeads,
       renderExplorer: renderExplorer,
       renderHorizon: renderHorizon,
       renderScoreboard: renderScoreboard,

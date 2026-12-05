@@ -2,7 +2,8 @@
  *
  * Zone and scoreboard payloads carry both input-mode buckets ("weather*" and the
  * announced "entsoe*"); the SPA keeps the weather rows only. There is no switch,
- * and a legacy #track=announced link is ignored (web/CLAUDE.md: latest and best only).
+ * and a legacy #track=announced link is ignored (web/CLAUDE.md: latest and best only). The
+ * scoreboard shows lead 1 only.
  */
 import { readFileSync } from "fs";
 import { fileURLToPath } from "url";
@@ -119,17 +120,15 @@ ok(T.state.track === "predicted", "#track=announced is ignored");
 T.writeHash();
 ok(!/track=/.test(globalThis.window.location.hash), "writeHash never emits track=");
 
-/* ---- scoreboard: weather rows only, full lead ladder ---- */
+/* ---- scoreboard: weather rows only, lead 1 only ---- */
 T.state.scoreboard = { zones: ["GR"], scores: [
   { zone: "GR", lead_days: 1, window: "all", input_mode: "weather", n_days: 5, mae: 12, bias: 0, corr: 0.9, code_version: 45 },
   { zone: "GR", lead_days: 2, window: "all", input_mode: "weather", n_days: 5, mae: 13, bias: 0, corr: 0.88, code_version: 45 },
   { zone: "GR", lead_days: 3, window: "all", input_mode: "weather", n_days: 5, mae: 14, bias: 0, corr: 0.86, code_version: 45 },
   { zone: "GR", lead_days: 1, window: "all", input_mode: "entsoe", n_days: 5, mae: 10, bias: 0, corr: 0.92, code_version: 45 },
 ] };
-ok(T.trackScores().every((s) => s.input_mode === "weather") && T.trackScores().length === 3,
-   "trackScores keeps the weather rows only");
-const leads = T.scoreboardLeads();
-ok(leads.length === 3 && leads[0] === 1 && leads[2] === 3, "scoreboard keeps the D-1..D-3 ladder");
+ok(T.trackScores().length === 1 && T.trackScores()[0].input_mode === "weather" && T.trackScores()[0].lead_days === 1,
+   "trackScores keeps the weather lead-1 row only");
 
 if (failures) {
   console.error("one_track: " + failures + " FAILURE(S)");

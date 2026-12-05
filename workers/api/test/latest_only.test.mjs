@@ -136,8 +136,8 @@ ok(texts.some((t) => /^Timestral 2Timestral \+ physics MAE 2\.0 €\/MWh on 3 h 
 const tPaths = getById("hz-wrap")._all((e) => e.tagName === "path" && String(e.attrs["stroke-width"]) === "2.2", []);
 ok(tPaths.length === 4, "recent days: a Timestral line on every day it was issued for, the not-yet-cleared day included (" + tPaths.length + ")");
 ok(getById("hz-wrap")._all((e) => e.tagName === "text" && e.textContent === "forecast", []).length === 1 &&
-   /issued 06:30 UTC for the next day/.test(getById("hz-sub").textContent),
-  "recent days: the subtitle says when Timestral is issued");
+   !/issued|UTC/.test(getById("hz-sub").textContent),
+  "recent days: the subtitle names no issue time (about.html's daily schedule says it, once)");
 T.state.day = "2026-11-17"; T.renderExplorer();
 const pills = getById("day-list")._all((e) => e._classes().includes("pill-tsfm"), []).map((e) => e.textContent);
 ok(pills.indexOf("Timestral 2.0") !== -1, "explorer day list: the MAE pill names the headline model (" + pills.join(",") + ")");
@@ -147,7 +147,7 @@ const S = (zone, lead, win, n, mae) => ({ zone: zone, lead_days: lead, window: w
   n_days: n, mae: mae, bias: -1, corr: 0.8, code_version: 44 });
 const table = () => getById("scoreboard-table");
 const rowOf = (zone) => table().querySelectorAll("tr").filter((r) => r.textContent.startsWith(zone))[0];
-T.state.res = "h60"; T.state.naive = "auto"; T.state.sort = { lead: null, metric: "mae", dir: 1 };
+T.state.res = "h60"; T.state.naive = "epf"; T.state.sort = { metric: "mae", dir: 1 };
 // old JSON: all + months only
 T.state.scoreboard = { zones: ["GR", "DE_LU"], scores: [S("GR", 1, "all", 60, 70), S("GR", 1, "2026-10", 31, 72),
   S("DE_LU", 1, "all", 60, 58)] };
@@ -160,9 +160,9 @@ ok(getById("window-note").hidden === true, "old JSON: no since-freeze note");
 // new JSON: since_freeze with GR 2 days (insufficient) and DE_LU 20 days
 T.state.scoreboard.scores.push(S("GR", 1, "since_freeze", 2, 40), S("DE_LU", 1, "since_freeze", 20, 30));
 const opts = optLabels();
-ok(opts[0] === "all=All days" &&
-   opts[1] === "since_freeze=since freeze (cv46, 2026-11-24) — the only out-of-sample physics record" &&
-   opts[2].startsWith("2026-10="), "window options: All days, since freeze (labelled), then months");
+ok(opts[0] === "all=Live: all days" &&
+   opts[1] === "since_freeze=Live since the freeze (cv46, 2026-11-24): the only out-of-sample physics record" &&
+   opts[2] === "2026-10=Live: 2026-10", "window options: live all days, live since freeze (labelled), then live months");
 T.state.window = "since_freeze";
 T.renderScoreboard();
 const note = getById("window-note");

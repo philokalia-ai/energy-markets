@@ -2,7 +2,7 @@
 
 A dependency-free single-page app for browsing the two current forecasts per
 bidding zone against settled actuals: **Timestral + physics** (the headline
-forecast) and the **physics clear** (cv45). Owner rule: the site shows the latest
+forecast) and the **physics clear** (cv46). Owner rule: the site shows the latest
 and best only — see [CLAUDE.md](CLAUDE.md). Plain HTML/CSS/JS
 — no build step, no CDNs, no external requests.
 
@@ -21,18 +21,26 @@ starting with `weather`) only; the payloads also carry the announced-input
 (`entsoe*`) rows, which the SPA filters out. The live Timestral + physics issue is
 conditioned on this same weather-track lead-1 sim.
 
-Because every forecast uses the latest admissible inputs, the lead/D-n
-dimension is collapsed everywhere to the **freshest forecast per delivery day**.
+The site and the API publish **lead 1 only**: the forecast of the next market day. The
+pipeline also clears leads 2–7 (physics only, no Timestral line); they lose to last week's
+price, so the API worker drops them from the zone, scoreboard and map payloads
+(`PUBLISHED_LEAD` in `workers/api/src/shape.js`) and serves no book for a day after tomorrow.
+
+## Live score and backtest
+
+Every score names its window and whether it is live or a backtest. The live score of the
+forecast is computed in one place, `live-score.js`, from the scoreboard's since-freeze window
+(see the file for the definition); every page that quotes the two-year backtest (rMAE 0.578)
+puts it next to that live number. No live number is written into the pages.
 
 ## Views
 
-- **Recent days** — a ribbon around now (6 cleared + 3 upcoming days; 3 + 2 on a
-  phone): Timestral + physics (solid violet, q10–q90 band; a day that only has the
+- **Recent days** — a ribbon around now (6 cleared days, 3 on a phone, and tomorrow
+  until its auction clears): Timestral + physics (solid violet, q10–q90 band; a day that only has the
   06:30 prices-only issue is labelled so and dashed), the physics clear labelled
   with its code_version, and the settled actual. Each day's caption gives the
   headline forecast's MAE, named ("Timestral 31", or "physics 47" on a day without a
-  Timestral issue); Timestral is lead-1 only, so the days right of "now" carry it
-  only between its 06:30 UTC issue and the noon auction. A cleared day whose actual is missing reads "no actual". See
+  Timestral issue). A cleared day whose actual is missing reads "no actual". See
   `models.html`.
 - **Map** — day-average price per zone (Forecast / Actual), plus **Error %**:
   the exporter-computed load-weighted WAPE per zone-day (null until the day
@@ -80,7 +88,7 @@ substitutes a snapshot. To develop offline, run the worker locally
 
 ## Data contracts
 
-`scoreboard` — aggregate accuracy per zone × lead × window × track.
+`scoreboard` — aggregate accuracy per zone × window × track, lead 1.
 `zones/<ZONE>` — per-day hourly predictions and actuals (days newest first;
 `actual` is `null` for hours that have not settled):
 

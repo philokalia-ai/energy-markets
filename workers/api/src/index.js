@@ -22,6 +22,16 @@ import { parquetReadObjects } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
 import { shapeZone, shapeScoreboard, shapeMap, shapeBook, shapeInputsZone, shapeReservoir, shapeUnits, shapeFlows } from "./shape.js";
 
+/* The latest market day whose book can be a lead-1 book: tomorrow in Europe/Athens. The book
+ * parquet does not carry its lead, and the pipeline writes books for every day it clears (up to
+ * seven ahead); a later day's book is a lead 2–7 clear, which is not published (PUBLISHED_LEAD). */
+export function latestPublishedBookDate(now) {
+  const today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Athens" }).format(now);
+  const d = new Date(today + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
+
 const ALLOWED_ORIGINS = [
   /^https:\/\/energy\.philokalia\.ai$/,
   /^https?:\/\/localhost(:\d+)?$/,
@@ -205,6 +215,7 @@ export default {
       route = "book";
       zone = m[1];
       date = m[2];
+      if (date > latestPublishedBookDate(new Date())) return errorResponse(request, 404, "no data for " + url.pathname);
     } else if ((m = url.pathname.match(/^\/api\/v1\/flows\/(\d{4}-\d{2}-\d{2})$/))) {
       route = "flows";
       date = m[1];
