@@ -239,7 +239,8 @@ def published(src, slot, day):
 
 def shadow_inputs(src, slot, day, tape_dir):
     """What the shadow re-runs: the published slice's issue time, the run that wrote it, and that run's weather tape
-    (the open-meteo answers it used, EUPHEMIA_WEATHER_TAPE in daily-forecast.yml) saved under `tape_dir`."""
+    (the open-meteo answers it used: every daily_forecast.jl run keeps them, daily-forecast.yml uploads them) saved
+    under `tape_dir`."""
     _, entry = published(src, slot, day)
     made = [P(e["prediction_made_utc"]) for e in entry.values() if e.get("prediction_made_utc")]
     if not made:

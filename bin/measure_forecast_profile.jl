@@ -4,7 +4,7 @@
 # persistence horizon bin/horizon_forecast.jl) on whatever store the environment selects (the run-local fill, or
 # Postgres for the baseline), with FORCE_RERUN so the no-clobber check does not skip the slices production already
 # froze — and WRITES NOTHING: the writers (write_forecast!, emit_input_corrections!, write_slice!) are replaced in
-# this process by captures. The captured slices go to DIR/prices_<label>.csv in the `compare` format
+# this process by captures, and the weather tape is not kept (weather_tape_start!). The captured slices go to DIR/prices_<label>.csv in the `compare` format
 # (day = market_date|L<lead>|<input_mode>, zone, period = slot start, price), so the existing compare step diffs them.
 #
 # usage: julia --project=. bin/measure_forecast_profile.jl --part clear|horizon --label pg|duckdb --out DIR
@@ -42,6 +42,8 @@ if PART == "clear"
     end
     emit_input_corrections!(day::Date; dry_run::Bool=false) =
         (println("measure: cv32 input corrections for $day not written (read-only check)"); 0)
+    weather_tape_start!(path::AbstractString) =
+        println("measure: weather tape $path not kept (read-only check)")
     t0 = time(); main()
     @printf("daily forecast (%s, %s): %.1f s\n", get(ENV, "INPUT_MODE", "?"), LABEL, time() - t0)
 else
