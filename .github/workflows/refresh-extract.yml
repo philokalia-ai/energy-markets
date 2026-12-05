@@ -109,6 +109,15 @@ jobs:
       - name: Push extract back to store
         run: bin/extract_store.sh push "data/extracts/$EXTRACT_NAME" "$EXTRACT_NAME"
 
+      # The daily shadow (forecast-shadow.yml, chained after this workflow) carries no store or database credentials:
+      # it reads this extract from the runner set's data volume. Replaced atomically (an open reader keeps its file).
+      - name: Hand the extract to the shadow (runner data volume)
+        if: ${{ env.EXTRACT_NAME == 'euphemia-live.duckdb' }}
+        run: |
+          mkdir -p /data/extracts
+          cp "data/extracts/$EXTRACT_NAME" /data/extracts/.euphemia-live.duckdb.tmp
+          mv /data/extracts/.euphemia-live.duckdb.tmp /data/extracts/euphemia-live.duckdb
+
       - name: Upload refresh manifest
         uses: actions/upload-artifact@v4
         with:

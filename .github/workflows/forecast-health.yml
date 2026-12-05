@@ -1,0 +1,92 @@
+name: Forecast health gate
+
+# The health gate of the published forecast (docs/forecast-health.md, bin/forecast_health.py). It only observes:
+# the public API (lead 1) and the day's daily-forecast.yml runs (logs, `presence` artifacts). It alarms on
+# operational state: the slot did not publish, published late, cleared on an incomplete network, carries filled
+# inputs, lacks the postsim overlay, or lacks leads 2-7 in the store. One Slack message per problem per slot,
+# nothing when the slot is healthy. Whether the physics itself is plausible is the shadow's question
+# (forecast-shadow.yml).
+#
+# A GitHub-hosted runner on purpose: the gate must not depend on the k8s runner it watches.
+# Secret (set by the owner): SLACK_WEBHOOK_URL, the same webhook as daily-forecast.yml's failure notice. Until it is
+# set, every problem is still in the run's summary; the Slack steps fail softly.
+on:
+  schedule:
+    - cron: "50 11 * * *"   # product: lead-1 physics + Timestral for tomorrow (after the 10:40 postsim, 11:30 publish)
+    - cron: "15 22 * * *"   # reference: the entsoe-track lead-1 slice for tomorrow (after the evening entsoe runs)
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "product | reference"
+        required: true
+        default: product
+        type: choice
+        options: [product, reference]
+      day:
+        description: "Delivery day YYYY-MM-DD (empty = tomorrow)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read     # the run list, logs and presence artifacts of daily-forecast.yml
+
+concurrency:
+  group: forecast-health-${{ inputs.slot || github.event.schedule }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      problems: ${{ steps.gate.outputs.problems }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the slot
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SLOT: ${{ inputs.slot || (github.event.schedule == '15 22 * * *' && 'reference' || 'product') }}
+          DAY: ${{ inputs.day }}
+        run: |
+          python3 bin/forecast_health.py --slot "$SLOT" ${DAY:+--day "$DAY"} --out problems.json \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "problems=$(python3 -c 'import json; print(json.dumps(json.load(open("problems.json"))))')" \
+            >> "$GITHUB_OUTPUT"
+
+      # silence must mean healthy: a gate that cannot run says so
+      - name: Notify when the gate itself fails
+        if: failure()
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          text: |
+            ⚠️ Forecast health gate could not run (GATE-ERROR): the slot is unverified.
+            🔗 ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        continue-on-error: true
+
+  alarm:
+    needs: check
+    if: ${{ needs.check.outputs.problems != '' && needs.check.outputs.problems != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        problem: ${{ fromJSON(needs.check.outputs.problems) }}
+    steps:
+      - name: One message per problem
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          text: |
+            🚨 Forecast ${{ matrix.problem.slot }} ${{ matrix.problem.day }}: ${{ matrix.problem.code }}
+            ${{ matrix.problem.text }}
+            ${{ join(matrix.problem.zones, ', ') }}
+            🔗 ${{ matrix.problem.link || format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        continue-on-error: true

@@ -1,0 +1,211 @@
+name: Forecast shadow (as-of re-run)
+
+# The daily shadow of the published forecast (docs/forecast-health.md, "The shadow"). After the nightly extract,
+# today's lead-1 slices are re-run from the state that was PUBLISHED by their issue time (bin/asof_replay.jl: the
+# real daily_forecast.jl main(), the clock pinned to the issue, the as-of rule on the extract) and compared with
+# what was published (bin/forecast_health.py --shadow). The re-run reads the weather the live run read: the writer
+# run's weather tape (daily-forecast.yml, EUPHEMIA_WEATHER_TAPE), with open-meteo itself unreachable, so a drift is
+# never a newer weather vintage. A drift means the live run read another state than the one published by its issue:
+# rows stamped before the issue but ingested after it, an ETL race, a fill that missed a table. It is never compared
+# with settled prices, so a model weakness the re-run shares does not alarm.
+#
+# Isolation: no secret in the shadow job's environment (no Postgres, no R2, no extract store): it reads the extract
+# the refresh-extract job leaves on the runner's data volume (/data/extracts, read-only here) and the tapes the
+# `inputs` job hands it, and writes only its own workspace. It never writes the production store or the public data
+# plane. Finding the writer runs and posting to Slack happen on GitHub-hosted runners.
+# Budget: the 06:30 pre-gate slot owns the runner set from 06:30; the shadow does not start after 04:30 UTC and is
+# bounded at 110 minutes, so it is finished before 06:30 (docs/forecast-health.md, "Runner budget").
+on:
+  workflow_run:
+    workflows: ["Refresh living DuckDB extract"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      day:
+        description: "Delivery day YYYY-MM-DD (empty = today UTC: the slices published yesterday)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forecast-shadow
+  cancel-in-progress: false
+
+jobs:
+  # the published issue times, the runs that wrote the slices and their weather tapes (GitHub API, public API)
+  inputs:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      day: ${{ steps.find.outputs.DAY }}
+      product_issue: ${{ steps.find.outputs.PRODUCT_ISSUE }}
+      product_tape: ${{ steps.find.outputs.PRODUCT_TAPE }}
+      reference_issue: ${{ steps.find.outputs.REFERENCE_ISSUE }}
+      reference_tape: ${{ steps.find.outputs.REFERENCE_TAPE }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find the published slices and their writers' weather tapes
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          DAY="${{ inputs.day }}"; DAY="${DAY:-$(date -u +%Y-%m-%d)}"
+          echo "DAY=$DAY" | tee -a "$GITHUB_OUTPUT"
+          for slot in product reference; do
+            python3 bin/forecast_health.py --slot "$slot" --day "$DAY" --tape tapes | tee -a "$GITHUB_OUTPUT"
+          done
+      - name: Hand the tapes to the shadow
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadow-tapes
+          path: tapes/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  shadow:
+    needs: inputs
+    runs-on: energy-markets-k8s
+    timeout-minutes: 110
+    outputs:
+      problems: ${{ steps.compare.outputs.problems }}
+    env:
+      JULIA_VERSION: "1.13.4"
+      JULIA_NUM_THREADS: 4
+      EXTRACT: /data/extracts/euphemia-live.duckdb
+      SHADOW_DIR: ${{ github.workspace }}/shadow
+      DAY: ${{ needs.inputs.outputs.day }}
+      PRODUCT_ISSUE: ${{ needs.inputs.outputs.product_issue }}
+      PRODUCT_TAPE: ${{ needs.inputs.outputs.product_tape }}
+      REFERENCE_ISSUE: ${{ needs.inputs.outputs.reference_issue }}
+      REFERENCE_TAPE: ${{ needs.inputs.outputs.reference_tape }}
+      # the weather comes from the writer's tape only: open-meteo is unreachable to the re-run
+      EUPHEMIA_OPENMETEO_URL: "http://127.0.0.1:9/v1/forecast"
+      EUPHEMIA_OPENMETEO_ARCHIVE_URL: "http://127.0.0.1:9/v1/archive"
+      EUPHEMIA_OPENMETEO_PREVRUNS_URL: "http://127.0.0.1:9/v1/forecast"
+      EUPHEMIA_OPENMETEO_GAPFILL: "0"
+    steps:
+      - name: Start only while the runner set is free (before 04:30 UTC)
+        if: ${{ github.event_name != 'workflow_dispatch' }}
+        run: |
+          if [ "$(date -u +%H%M)" -gt 0430 ]; then
+            echo "::warning::$(date -u +%H:%M) UTC: too close to the 06:30 pre-gate slot — no shadow today"; exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: The extract
+        run: test -s "$EXTRACT" || { echo "::error::no extract at $EXTRACT"; exit 1; }
+
+      - name: The writers' weather tapes
+        if: ${{ env.PRODUCT_TAPE != '' || env.REFERENCE_TAPE != '' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: shadow-tapes
+          path: tapes
+
+      - name: Setup Julia
+        uses: julia-actions/setup-julia@v1
+        with:
+          version: ${{ env.JULIA_VERSION }}
+
+      - name: Install Julia dependencies
+        run: julia --project=. -e "using Pkg; isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add(); Pkg.instantiate(); Pkg.precompile()"
+
+      # the published weather lead-1 slice is written by the lead1 profile (08:55 / 09:55): re-run as that profile at
+      # the published issue, on its writer's weather tape (no tape, no product shadow: the comparison says so)
+      - name: Shadow of the product slot
+        if: ${{ env.PRODUCT_ISSUE != '' && env.PRODUCT_TAPE != '' }}
+        timeout-minutes: 45
+        env:
+          EUPHEMIA_DATA_STORE: duckdb   # bin/asof_replay.jl reads the extract only (as-of views), writes a local results DB
+          EUPHEMIA_WEATHER_DUCKDB: ${{ github.workspace }}/tapes/product-weather-tape.duckdb
+        run: |
+          eval "$(bash bin/forecast_profile_env.sh lead1 false)"
+          export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE EUPHEMIA_REQUIRE_JAO
+          export OPTIMIZER=highs SKIP_CLEAR=false FORCE_RERUN=false
+          julia --project=. bin/asof_replay.jl --extract "$EXTRACT" --issue "$PRODUCT_ISSUE" \
+            --results "$SHADOW_DIR/product.duckdb" --work "$SHADOW_DIR/work-product" --prices-csv "$SHADOW_DIR/product.csv"
+
+      # the entsoe track's lead 1 only (the 26 Nov evening ETL race capped 25 zones at EUR 3,000 in this slice). It reads
+      # no open-meteo weather; were it to, its writer's tape answers, or the request fails (open-meteo unreachable).
+      - name: Shadow of the reference slot
+        if: ${{ !cancelled() && env.REFERENCE_ISSUE != '' }}
+        timeout-minutes: 45
+        env:
+          EUPHEMIA_DATA_STORE: duckdb
+        run: |
+          if [ -n "$REFERENCE_TAPE" ]; then export EUPHEMIA_WEATHER_DUCKDB="$GITHUB_WORKSPACE/tapes/reference-weather-tape.duckdb"; fi
+          eval "$(bash bin/forecast_profile_env.sh entsoe)"
+          MAX_LEAD_DAYS=1
+          export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE
+          export OPTIMIZER=highs SKIP_CLEAR=false FORCE_RERUN=false
+          julia --project=. bin/asof_replay.jl --extract "$EXTRACT" --issue "$REFERENCE_ISSUE" \
+            --results "$SHADOW_DIR/reference.duckdb" --work "$SHADOW_DIR/work-reference" --prices-csv "$SHADOW_DIR/reference.csv"
+
+      - name: Compare with what was published
+        id: compare
+        if: ${{ !cancelled() }}
+        run: |
+          for slot in product reference; do
+            f="$SHADOW_DIR/$slot.csv"; out="$SHADOW_DIR/$slot-problems.json"
+            if [ "$slot" = product ]; then issue="$PRODUCT_ISSUE"; tape="$PRODUCT_TAPE"; else issue="$REFERENCE_ISSUE"; tape=x; fi
+            if [ -s "$f" ]; then
+              python3 bin/forecast_health.py --slot "$slot" --day "$DAY" --shadow "$f" --out "$out" | tee -a "$GITHUB_STEP_SUMMARY"
+            elif [ -z "$issue" ]; then
+              echo "[]" > "$out"   # nothing published: the gate's MISSING has said so
+            else
+              if [ -z "$tape" ]; then why="not cross-checked: the run that wrote it kept no weather tape"
+              else why="the shadow re-run produced no prices (see the run)"; fi
+              python3 -c "import json,sys; json.dump([{'code':'SHADOW','slot':sys.argv[1],'day':sys.argv[2],'zones':[],'link':'', \
+                'text':f'{sys.argv[1]} {sys.argv[2]}: {sys.argv[4]}'}], open(sys.argv[3],'w'))" "$slot" "$DAY" "$out" "$why"
+              echo "SHADOW: $slot $DAY: $why" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          echo "problems=$(python3 -c 'import json,sys; print(json.dumps(sum((json.load(open(f)) for f in sys.argv[1:]), [])))' \
+            "$SHADOW_DIR"/product-problems.json "$SHADOW_DIR"/reference-problems.json)" >> "$GITHUB_OUTPUT"
+
+  # on a GitHub-hosted runner, so the shadow job itself carries no secret at all
+  notify-failure:
+    needs: shadow
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          text: |
+            ⚠️ Forecast shadow could not run: yesterday's published slices are not cross-checked.
+            🔗 ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        continue-on-error: true
+
+  alarm:
+    needs: shadow
+    if: ${{ always() && needs.shadow.outputs.problems != '' && needs.shadow.outputs.problems != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        problem: ${{ fromJSON(needs.shadow.outputs.problems) }}
+    steps:
+      - name: One message per problem
+        uses: 8398a7/action-slack@v3
+        with:
+          status: failure
+          webhook_url: ${{ secrets.SLACK_WEBHOOK_URL }}
+          text: |
+            🚨 Forecast ${{ matrix.problem.slot }} ${{ matrix.problem.day }}: ${{ matrix.problem.code }}
+            ${{ matrix.problem.text }}
+            ${{ join(matrix.problem.zones, ', ') }}
+            🔗 ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+        continue-on-error: true
