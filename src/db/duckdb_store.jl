@@ -250,6 +250,10 @@ function _duckdb_rewrite(sql::AbstractString)
     s = replace(s, r"<>\s*ALL\((\$\d+)\)" => s"NOT IN (SELECT unnest(\1))")
     # to_char(x, 'YYYYMMDD-HH24MI') -> strftime(x, '%Y%m%d-%H%M') (same arg order)
     s = replace(s, "'YYYYMMDD-HH24MI'" => "'%Y%m%d-%H%M'")
+    # to_char(x, 'YYYY-MM') -> strftime(x, '%Y-%m'): the scoreboard's month windows
+    # (bin/export_web_parquet.jl, bin/export_forecast_json.jl). Unrewritten, strftime
+    # returns the literal 'YYYY-MM', so every month pooled into one window of that name.
+    s = replace(s, "'YYYY-MM'" => "'%Y-%m'")
     s = replace(s, "to_char(" => "strftime(")
     # get_generators' day-outage arrays use Postgres multi-arg table unnest,
     # which DuckDB does not support. DuckDB unnests multiple lists in one SELECT
