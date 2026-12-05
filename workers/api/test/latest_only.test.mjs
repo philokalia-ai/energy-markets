@@ -136,8 +136,8 @@ ok(texts.some((t) => /^Timestral 2Timestral \+ physics MAE 2\.0 €\/MWh on 3 h 
 const tPaths = getById("hz-wrap")._all((e) => e.tagName === "path" && String(e.attrs["stroke-width"]) === "2.2", []);
 ok(tPaths.length === 4, "recent days: a Timestral line on every day it was issued for, the not-yet-cleared day included (" + tPaths.length + ")");
 ok(getById("hz-wrap")._all((e) => e.tagName === "text" && e.textContent === "forecast", []).length === 1 &&
-   /issued 06:30 UTC for the next day/.test(getById("hz-sub").textContent),
-  "recent days: the subtitle says when Timestral is issued");
+   !/issued|UTC/.test(getById("hz-sub").textContent),
+  "recent days: the subtitle names no issue time (about.html's daily schedule says it, once)");
 T.state.day = "2026-11-17"; T.renderExplorer();
 const pills = getById("day-list")._all((e) => e._classes().includes("pill-tsfm"), []).map((e) => e.textContent);
 ok(pills.indexOf("Timestral 2.0") !== -1, "explorer day list: the MAE pill names the headline model (" + pills.join(",") + ")");

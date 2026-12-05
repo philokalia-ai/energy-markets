@@ -2,7 +2,7 @@
 
 A dependency-free single-page app for browsing the two current forecasts per
 bidding zone against settled actuals: **Timestral + physics** (the headline
-forecast) and the **physics clear** (cv45). Owner rule: the site shows the latest
+forecast) and the **physics clear** (cv46). Owner rule: the site shows the latest
 and best only — see [CLAUDE.md](CLAUDE.md). Plain HTML/CSS/JS
 — no build step, no CDNs, no external requests.
 

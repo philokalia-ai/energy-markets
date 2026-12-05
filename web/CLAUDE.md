@@ -8,7 +8,7 @@
   scoreboard by `live-score.js` and shown next to the backtest. Never quote the backtest as
   the live number, and never write a live number into a page;
 - lead 1 only (the next market day): leads 2–7 are not published;
-- the current physics clear (**cv45**);
+- the current physics clear (**cv46**);
 - the current methods.
 
 So:

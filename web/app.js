@@ -1297,7 +1297,7 @@
   }
   function tsfmIssueText(day) {
     var mode = isCombined(day) ? "Timestral + physics: settled prices + the frozen lead-1 physics clear" : "Timestral 06:30 UTC issue, settled prices only";
-    var at = day.tsfm_issue_utc ? " · issued " + day.tsfm_issue_utc.replace("T", " ").replace(":00Z", " UTC") : "";
+    var at = day.tsfm_issue_utc ? " · inputs as of " + day.tsfm_issue_utc.replace("T", " ").replace(":00Z", " UTC") : "";
     return mode + at;
   }
   function riskBadge(day) {
@@ -1944,7 +1944,7 @@
       "Settled price on the " + pastN + " cleared day" + (pastN === 1 ? "" : "s") +
       (futureN ? ", forecast alone on the next day" : "") +
       " · captions: MAE (€/MWh) of the named forecast" +
-      (hasT ? " · Timestral is issued 06:30 UTC for the next day" : "") + " · Athens hours";
+      " · Athens hours";
 
     var C = chartColors();
     var items = [];
