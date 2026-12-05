@@ -3,8 +3,11 @@
 **Nobody reads the website yet.** It shows the latest and best only:
 
 - the current champion forecast, **Timestral + physics** (Timestral conditioned on
-  the lead-1 physics clear; rMAE 0.578 vs the D-1 naive on the live weather track, 0.555 on the
-  cv45 record physics — see `models.html` for the coverage of each);
+  the lead-1 physics clear). Its two-year **backtest** is rMAE 0.578 vs the D-1 naive on the
+  weather track (0.555 on the cv45 record physics); its **live** score is computed from the
+  scoreboard by `live-score.js` and shown next to the backtest. Never quote the backtest as
+  the live number, and never write a live number into a page;
+- lead 1 only (the next market day): leads 2–7 are not published;
 - the current physics clear (**cv45**);
 - the current methods.
 

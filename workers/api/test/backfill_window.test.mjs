@@ -96,7 +96,7 @@ const table = () => getById("scoreboard-table");
 const rowOf = (zone) => table().querySelectorAll("tr").filter((r) => r.textContent.startsWith(zone))[0];
 Object.defineProperty(getById("window-select"), "options", { get() { return this.children; } });
 const optLabels = () => { T.renderWindowSelect(); return getById("window-select").children.map((o) => o.value + "=" + o.textContent); };
-T.state.track = "predicted"; T.state.res = "h60"; T.state.naive = "auto"; T.state.sort = { lead: null, metric: "mae", dir: 1 };
+T.state.track = "predicted"; T.state.res = "h60"; T.state.naive = "epf"; T.state.sort = { metric: "mae", dir: 1 };
 
 // old JSON
 T.state.scoreboard = { zones: ["GR", "DE_LU"], scores: [S("GR", "all", 60, 70), S("GR", "2026-10", 31, 72), S("DE_LU", "all", 60, 58)] };
@@ -112,7 +112,7 @@ T.state.scoreboard.scores.push(S("GR", "since_freeze", 2, 40),
 const o = optLabels();
 // The cv44 reconstruction is superseded by cv45 (web/CLAUDE.md): the window is no longer offered
 // in the select; the rendering below is kept for old #window=backfilled links.
-ok(o[0] === "all=All days" && /^since_freeze=/.test(o[1]) && /^2026-10=/.test(o[2]) && !o.some((x) => /backfilled/.test(x)),
+ok(o[0] === "all=Live: all days" && /^since_freeze=Live since/.test(o[1]) && /^2026-10=Live: 2026-10$/.test(o[2]) && !o.some((x) => /backfilled/i.test(x)),
   "options: All days, since freeze, months — no backfilled window — " + o.join(" | "));
 T.state.window = "backfilled"; T.renderScoreboard();
 const note = getById("window-note");

@@ -497,7 +497,7 @@
     <li><span class="t-time">00:00 UTC</span><span>Data fill: actuals for settled days;
       realized days are scored and the scoreboard updates.</span></li>
     <li><span class="t-time">06:30 UTC</span><span><strong>Pre-gate run</strong> — the
-      weather track for every lead D+1…D+7, hours before the auction gate
+      weather track for tomorrow, hours before the auction gate
       (10:00/11:00 UTC). Every row written here is pre-auction. JAO's capacities for
       tomorrow (maximum bilateral exchanges on flow-based borders) have not been published
       yet, so the network degrades to demonstrated capability rather than guessing.</span></li>
@@ -515,15 +515,6 @@
       fills whatever the morning could not see. Writes never overwrite a pre-gate
       row.</span></li>
   </ul>
-
-  <h2>The 7-day horizon and the vintage record</h2>
-  <p>
-    The physics clears every market day up to seven days ahead, each lead a full clear on
-    that day's weather vintage. Every day the pipeline writes the newly-due vintage for each future
-    day and <strong>never overwrites an earlier one</strong>, each stamped with the moment
-    it was made. The <a href="./index.html">recent-days</a> view shows the freshest
-    vintage per delivery day.
-  </p>
 
 
   <h2 id="bidding-strategies">Bidding strategies — how each region's order book is built</h2>
@@ -617,16 +608,17 @@
 
   <h2>Scoring, honestly</h2>
   <p>
-    As days settle, predictions are scored per zone and per lead time against the
+    As days settle, predictions are scored per zone against the
     official SDAC day-ahead auction prices: <strong>MAE</strong> (mean absolute error,
     €/MWh), <strong>bias</strong> (mean simulated&nbsp;−&nbsp;actual — negative means the
     model under-prices, which for a competitive counterfactual is a signal, not a bug),
     <strong>correlation</strong> of hourly prices, and <strong>rMAE</strong>: MAE divided
     by that of a naive forecast (the settled price one day earlier) on the same hours.
     Whole-sample, never cherry-picked; weak zones are shown with the same prominence as
-    strong ones. The headline forecast, Timestral + physics, scores
-    <strong>rMAE 0.578 vs the D-1 naive</strong> over a two-year backtest of the live
-    configuration, 718 days × 39 zones (<a href="./models.html">details and coverage</a>). The physics clear's live scores by zone and
+    strong ones. The headline forecast, Timestral + physics, scores live
+    <strong><span data-live-score></span></strong>; in a two-year backtest of the same
+    configuration (16 Nov 2024 – 15 Nov 2026, 718 days × 39 zones) it scored rMAE 0.578 vs the D-1 naive
+    (<a href="./models.html">details and coverage</a>). The physics clear's live scores by zone and
     window are on the <a href="./index.html#view=board">scoreboard</a>.
   </p>
   <p>
@@ -838,5 +830,6 @@ EUPHEMIA_DATA_STORE=duckdb \
   document.addEventListener("click", hide);
 })();
 </script>
+<script src="./live-score.js"></script>
 </body>
 </html>

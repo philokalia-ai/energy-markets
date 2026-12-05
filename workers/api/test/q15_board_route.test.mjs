@@ -101,7 +101,7 @@ const cellsOf = (zone) => table().querySelectorAll("tr").filter((r) => r.textCon
 globalThis.window.location.hash = "#view=board&zone=GR&res=q15";
 T.readHash(); T.renderScoreboard();
 ok(T.state.res === "q15", "#res=q15 -> state.res = q15");
-ok(/15-min · Lead D-1/.test(table().textContent), "15-min board header shown");
+ok(/15-min · Next day \(lead D-1\)/.test(table().textContent), "15-min board header shown");
 ok(/52\.0/.test(cellsOf("GR").textContent) && !/50\.0/.test(cellsOf("GR").textContent), "GR shows the q15 MAE only");
 ok(/—/.test(cellsOf("CH").textContent), "CH (no native PT15M) shows — on the 15-min board");
 ok(getById("res-select").value === "q15", "the select follows the URL");

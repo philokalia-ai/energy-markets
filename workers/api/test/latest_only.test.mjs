@@ -147,7 +147,7 @@ const S = (zone, lead, win, n, mae) => ({ zone: zone, lead_days: lead, window: w
   n_days: n, mae: mae, bias: -1, corr: 0.8, code_version: 44 });
 const table = () => getById("scoreboard-table");
 const rowOf = (zone) => table().querySelectorAll("tr").filter((r) => r.textContent.startsWith(zone))[0];
-T.state.res = "h60"; T.state.naive = "auto"; T.state.sort = { lead: null, metric: "mae", dir: 1 };
+T.state.res = "h60"; T.state.naive = "epf"; T.state.sort = { metric: "mae", dir: 1 };
 // old JSON: all + months only
 T.state.scoreboard = { zones: ["GR", "DE_LU"], scores: [S("GR", 1, "all", 60, 70), S("GR", 1, "2026-10", 31, 72),
   S("DE_LU", 1, "all", 60, 58)] };
@@ -160,9 +160,9 @@ ok(getById("window-note").hidden === true, "old JSON: no since-freeze note");
 // new JSON: since_freeze with GR 2 days (insufficient) and DE_LU 20 days
 T.state.scoreboard.scores.push(S("GR", 1, "since_freeze", 2, 40), S("DE_LU", 1, "since_freeze", 20, 30));
 const opts = optLabels();
-ok(opts[0] === "all=All days" &&
-   opts[1] === "since_freeze=since freeze (cv46, 2026-11-24) — the only out-of-sample physics record" &&
-   opts[2].startsWith("2026-10="), "window options: All days, since freeze (labelled), then months");
+ok(opts[0] === "all=Live: all days" &&
+   opts[1] === "since_freeze=Live since the freeze (cv46, 2026-11-24): the only out-of-sample physics record" &&
+   opts[2] === "2026-10=Live: 2026-10", "window options: live all days, live since freeze (labelled), then live months");
 T.state.window = "since_freeze";
 T.renderScoreboard();
 const note = getById("window-note");

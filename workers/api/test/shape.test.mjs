@@ -9,14 +9,15 @@
  * is numeric (5 == 5.0) and order-insensitive where the contract does not
  * fix an order (scoreboard.scores). generated_utc is exempt: the JSON
  * exporter stamps its own export instant, the API stamps the data plane's
- * manifest.updated_at.
+ * manifest.updated_at. The JSON exporter writes every lead; the API publishes
+ * lead 1 only (PUBLISHED_LEAD), so the reference is cut to lead 1 first.
  */
 import { readFileSync, readdirSync, existsSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
 import { parquetReadObjects } from "hyparquet";
 import { compressors } from "hyparquet-compressors";
-import { shapeZone, shapeScoreboard, shapeMap } from "../src/shape.js";
+import { shapeZone, shapeScoreboard, shapeMap, PUBLISHED_LEAD } from "../src/shape.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const STAGING = process.env.STAGING || join(here, "../../../data/web/v1");
@@ -77,12 +78,31 @@ function diff(a, b, path) {
 
 const manifest = JSON.parse(readFileSync(join(STAGING, "manifest.json"), "utf8"));
 
+// The JSON exporter's reference cut to what the API publishes: lead 1.
+const isPub = (lead) => Number(lead) === PUBLISHED_LEAD;
+function publishedZone(j) { return Object.assign({}, j, { days: j.days.filter((d) => isPub(d.lead_days)) }); }
+function publishedBoard(j) { return Object.assign({}, j, { scores: j.scores.filter((s) => isPub(s.lead_days)) }); }
+function publishedMap(j) {
+  const days = [];
+  for (const day of j.days) {
+    const tracks = {};
+    for (const t of Object.keys(day.tracks || {})) {
+      tracks[t] = {};
+      for (const [z, v] of Object.entries(day.tracks[t])) if (isPub(v.lead)) tracks[t][z] = v;
+    }
+    if (!Object.values(tracks).some((t) => Object.keys(t).length)) continue;
+    const zones = Object.keys(tracks.predicted || {}).length ? tracks.predicted : (tracks.announced || {});
+    days.push(Object.assign({}, day, { tracks: tracks, zones: zones }));
+  }
+  return Object.assign({}, j, { days: days });
+}
+
 // ---- zones ----------------------------------------------------------------
 const zoneFiles = readdirSync(join(REF, "zones")).filter((f) => f.endsWith(".json"));
 let zonesOk = 0;
 for (const f of zoneFiles) {
   const zone = f.replace(/\.json$/, "");
-  const refJson = JSON.parse(readFileSync(join(REF, "zones", f), "utf8"));
+  const refJson = publishedZone(JSON.parse(readFileSync(join(REF, "zones", f), "utf8")));
   const pqPath = join(STAGING, "zones", zone + ".parquet");
   if (!existsSync(pqPath)) {
     fail("zones/" + zone + ": parquet missing");
@@ -97,7 +117,7 @@ console.log("zones: " + zonesOk + "/" + zoneFiles.length + " equal");
 
 // ---- scoreboard -------------------------------------------------------------
 {
-  const refJson = JSON.parse(readFileSync(join(REF, "scoreboard.json"), "utf8"));
+  const refJson = publishedBoard(JSON.parse(readFileSync(join(REF, "scoreboard.json"), "utf8")));
   const got = shapeScoreboard(await readParquet(join(STAGING, "scoreboard.parquet")), manifest);
   if (!got.generated_utc) fail("scoreboard: generated_utc missing");
   const key = (s) => [s.zone, s.lead_days, s.input_mode, s.window].join("|");
@@ -115,7 +135,7 @@ console.log("zones: " + zonesOk + "/" + zoneFiles.length + " equal");
 
 // ---- map --------------------------------------------------------------------
 {
-  const refJson = JSON.parse(readFileSync(join(REF, "map.json"), "utf8"));
+  const refJson = publishedMap(JSON.parse(readFileSync(join(REF, "map.json"), "utf8")));
   const got = shapeMap(await readParquet(join(STAGING, "map.parquet")), manifest);
   if (!got.generated_utc) fail("map: generated_utc missing");
   const canon = (j) => ({

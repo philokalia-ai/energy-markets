@@ -7,6 +7,11 @@
  */
 
 const MARKET_DAY_TZ = "Europe/Athens";
+// The site and the API publish lead 1 only: the forecast of the next market day. The pipeline
+// still clears and stores leads 2–7 (physics only, no Timestral line); they lose to last week's
+// price, so they are not published. The R2 parquet carries them; the shapers drop them here.
+export const PUBLISHED_LEAD = 1;
+const isPublishedLead = (lead) => num(lead) === PUBLISHED_LEAD;
 // The two tracks of the global Predicted / As-announced lens (input_mode buckets:
 // "weather*" -> predicted, everything else -> announced).
 const TRACK_KEYS = ["predicted", "announced"];
@@ -38,7 +43,7 @@ function dateStr(v) {
 }
 
 /**
- * zones/<Z>.parquet rows -> {zone, market_day_tz, days:[...]}.
+ * zones/<Z>.parquet rows -> {zone, market_day_tz, days:[...]}, lead 1 only (PUBLISHED_LEAD).
  * Rows are exported grouped by (market_date desc, lead asc, entsoe-first)
  * with hours ascending inside each group; grouping by first appearance
  * reproduces the JSON exporter's day order exactly.
@@ -61,11 +66,9 @@ const Q15_DAY = ["n_q15", "mae_q15", "bias_q15", "corr_q15", "shape_floor_q15"];
 const RES_DAY = ["resolution", "actual_resolution"];
 const Q15_BOARD = ["n_days_q15", "mae_q15", "bias_q15", "corr_q15", "shape_floor_q15"];
 // Naive baselines + rMAE (#431, bin/naive_baselines.jl → additive scoreboard
-// columns): passed through only when the parquet carries them. d1 / epf need
-// D-1 prices, which exist at issue only for lead <= 1: at leads >= 2 those keys
-// are ABSENT (as in the JSON exporter), not null.
-const NAIVE_BOARD = ["n_naive", "mae_paired", "mae_naive_d7", "rmae_d7"];
-const NAIVE_BOARD_LEAD1 = ["mae_naive_d1", "mae_naive_epf", "rmae_d1", "rmae_epf"];
+// columns): passed through only when the parquet carries them.
+const NAIVE_BOARD = ["n_naive", "mae_paired", "mae_naive_d7", "rmae_d7",
+  "mae_naive_d1", "mae_naive_epf", "rmae_d1", "rmae_epf"];
 // Timestral board fields (live lead-1 weather rows + the "backfilled" window, bin/tsfm_backfill_scores.jl
 // TSFM_BACKFILL_BOARD_COLS). Passed through on the rows that carry them only.
 const TSFM_BACKFILL_NUM = ["tsfm_n_days", "tsfm_n", "tsfm_mae", "tsfm_mae_naive_d1", "tsfm_mae_naive_d7",
@@ -79,6 +82,7 @@ export function shapeZone(rows, zone) {
   const hasQ15 = has(rows, "mae_q15");
   const hasRes = has(rows, "resolution");
   for (const r of rows) {
+    if (!isPublishedLead(r.lead_days)) continue;
     const date = dateStr(r.market_date);
     const lead = num(r.lead_days);
     const mode = r.input_mode;
@@ -138,7 +142,7 @@ export function shapeZone(rows, zone) {
 }
 
 /**
- * scoreboard.parquet rows + manifest -> scoreboard.json shape.
+ * scoreboard.parquet rows + manifest -> scoreboard.json shape, lead 1 only.
  * generated_utc is the data-plane freshness stamp (manifest.updated_at).
  */
 export function shapeScoreboard(rows, manifest) {
@@ -149,7 +153,7 @@ export function shapeScoreboard(rows, manifest) {
     code_version: manifest.code_version,
     market_day_tz: MARKET_DAY_TZ,
     zones: manifest.zones,
-    scores: rows.map(function (r) {
+    scores: rows.filter(function (r) { return isPublishedLead(r.lead_days); }).map(function (r) {
       const out = {
         zone: r.zone,
         lead_days: num(r.lead_days),
@@ -169,10 +173,7 @@ export function shapeScoreboard(rows, manifest) {
         for (const k of TSFM_BACKFILL_NUM) out[k] = num(r[k]);
         if (r.tsfm_arm !== undefined && r.tsfm_arm !== null) out.tsfm_arm = String(r.tsfm_arm);
       }
-      if (hasNaive) {
-        for (const k of NAIVE_BOARD) out[k] = num(r[k]);
-        if (out.lead_days <= 1) for (const k of NAIVE_BOARD_LEAD1) out[k] = num(r[k]);
-      }
+      if (hasNaive) for (const k of NAIVE_BOARD) out[k] = num(r[k]);
       return out;
     }),
   };
@@ -384,7 +385,8 @@ export function shapeFlows(rows) {
 }
 
 /**
- * map.parquet rows + manifest -> map.json shape (days sorted by date asc).
+ * map.parquet rows + manifest -> map.json shape (days sorted by date asc), lead 1 only: a
+ * zone-day whose freshest row is a deeper lead is left out.
  *
  * Track-aware (the global Predicted / As-announced lens): each row carries a
  * `track` column ("predicted" | "announced"). Each day emits BOTH tracks under
@@ -396,6 +398,7 @@ export function shapeFlows(rows) {
 export function shapeMap(rows, manifest) {
   const byDate = new Map();
   for (const r of rows) {
+    if (!isPublishedLead(r.lead)) continue;
     const date = dateStr(r.market_date);
     const track = r.track === "predicted" ? "predicted" : "announced";
     let day = byDate.get(date);
