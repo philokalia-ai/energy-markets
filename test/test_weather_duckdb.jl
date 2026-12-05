@@ -219,14 +219,19 @@ end
 
 @testset "weather tape: the live run's answers, replayed" begin
     dir = mktempdir()
-    tape = joinpath(dir, "weather-tape.duckdb")
+    tape = weather_tape_file(joinpath(dir, "results.duckdb"))   # next to the run's results DuckDB
+    @test tape == joinpath(dir, "weather-tape.duckdb")
     body = wxt_body()
     base = "http://open-meteo.weather.svc.cluster.local/v1/forecast"
     sfx = "_previous_day1"
     res_vars = ["wind_speed_100m", "shortwave_radiation"] .* sfx
     ml_vars = ["wind_speed_100m", "shortwave_radiation", "cloud_cover", "surface_pressure"] .* sfx
     load_vars = ["temperature_2m", "shortwave_radiation"] .* sfx
-    withenv("EUPHEMIA_WEATHER_TAPE" => tape, "EUPHEMIA_WEATHER_DUCKDB" => nothing) do
+    # before the run starts its tape (daily_forecast.jl main), nothing is recorded
+    weather_tape_record(url(base, WXT_CELLS, res_vars), body)
+    @test isempty(WEATHER_TAPE)
+    weather_tape_start!(tape)
+    withenv("EUPHEMIA_WEATHER_DUCKDB" => nothing) do
         weather_tape_record(url(base, WXT_CELLS, res_vars), body)
         weather_tape_record(url(base, WXT_CELLS, ml_vars), body)
         weather_tape_record(url(base, WXT_CELLS[2:3], load_vars; d0="2026-09-14"), body |> b -> begin
@@ -257,22 +262,32 @@ end
         @test_throws ErrorException weather_duckdb_answer(url(base, WXT_CELLS[1:1], load_vars))
         @test_throws ErrorException weather_duckdb_answer(url(base, WXT_CELLS, res_vars; d0="2026-09-20", d1="2026-09-20"))
     end
-    # two answers that disagree: the later one is kept and the disagreement counted
+    # two answers that disagree: the later one is kept and the disagreement counted; a second attempt in the
+    # same run dir (the crash-retry loop) merges into the first attempt's tape, its own answers winning
     one = JSON.parse(body)[1]
     two = deepcopy(one); two["hourly"][res_vars[1]][1] = 1.0e9
-    withenv("EUPHEMIA_WEATHER_TAPE" => tape) do
-        weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(one))
-        weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(two))
-        @test weather_tape_write(tape) == 2 * (2 * 48)
+    three = deepcopy(one); three["hourly"][res_vars[1]][1] = 7.0
+    rtape = weather_tape_file(joinpath(dir, "retry", "results.duckdb"))
+    weather_tape_start!(rtape)
+    weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(one))
+    weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(two))
+    weather_tape_record(url(base, WXT_CELLS[1:1], res_vars; d0="2026-09-20", d1="2026-09-20"), "{}")
+    @test weather_tape_write(rtape) == 2 * (2 * 48)          # the run dir is made if missing
+    tapemeta(p) = let db = DuckDB.DB(p; readonly=true), con = DBInterface.connect(db)
+        m = Dict(String(r[1]) => String(r[2]) for r in Tables_rows(DBInterface.execute(con, "SELECT * FROM weather_vintages_meta")))
+        v = Tables_rows(DBInterface.execute(con, "SELECT value FROM weather_vintages WHERE var = '$(res_vars[1])' ORDER BY time_utc, lat DESC LIMIT 1"))[1][1]
+        n = Tables_rows(DBInterface.execute(con, "SELECT count(*) FROM weather_vintages"))[1][1]
+        c = Tables_rows(DBInterface.execute(con, "SELECT count(*) FROM weather_vintages_coverage"))[1][1]
+        DBInterface.close!(con); DuckDB.close(db); (m, v, n, c)
     end
-    let db = DuckDB.DB(tape; readonly=true), con = DBInterface.connect(db)
-        @test only(only(DBInterface.execute(con, "SELECT value FROM weather_vintages_meta WHERE key = 'conflicts'"))) == "1"
-        @test only(only(DBInterface.execute(con, "SELECT max(value) FROM weather_vintages"))) == 1.0e9
-        DBInterface.close!(con); DuckDB.close(db)
-    end
-    # no tape configured: nothing recorded, nothing written
-    withenv("EUPHEMIA_WEATHER_TAPE" => nothing) do
-        weather_tape_record(url(base, WXT_CELLS, res_vars), body)
-        @test isempty(WEATHER_TAPE)
-    end
+    m1, v1, n1, c1 = tapemeta(rtape)
+    @test m1["conflicts"] == "1" && m1["unrecorded"] == "1" && v1 == 1.0e9 && n1 == 2 * 48 && c1 == 2
+    weather_tape_record(url(base, WXT_CELLS[1:1], res_vars), JSON.json(three))     # the next attempt
+    weather_tape_record(url(base, WXT_CELLS[2:2], res_vars), body |> b -> JSON.json(JSON.parse(b)[2]))
+    @test weather_tape_write(rtape) == 2 * (2 * 48) - 4      # cell 2 has two null hours per variable
+    m2, v2, n2, c2 = tapemeta(rtape)
+    @test v2 == 7.0 && n2 == 2 * 2 * 48 - 4 && c2 == 4          # the later attempt wins; both attempts' cells kept
+    @test m2["conflicts"] == "2" && m2["unrecorded"] == "1" && m2["models"] == "gfs_seamless"
+    weather_tape_start!("")
+    GC.gc()
 end

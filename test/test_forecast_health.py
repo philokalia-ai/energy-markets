@@ -156,13 +156,23 @@ class ForecastHealth(unittest.TestCase):
         product = next(st for st in job["steps"] if st.get("name") == "Shadow of the product slot")
         self.assertIn("PRODUCT_TAPE", product["if"])
         self.assertIn("product-weather-tape.duckdb", product["env"]["EUPHEMIA_WEATHER_DUCKDB"])
-        # ... and the live forecast keeps that tape
-        forecast = yaml.safe_load((root / "daily-forecast.yml").read_text())["jobs"]
-        steps = [st for j in forecast.values() for st in j.get("steps", [])]
-        gen = next(st for st in steps if st.get("name") == "Generate daily forecasts")
-        self.assertTrue(gen["env"]["EUPHEMIA_WEATHER_TAPE"].endswith("/weather-tape.duckdb"))
-        up = next(st for st in steps if st.get("name") == "Upload weather tape")
+        # ... and every live forecast keeps that tape, unconditionally: daily_forecast.jl main() writes it next to its
+        # results DuckDB (no switch), and daily-forecast.yml uploads that file
+        repo = root.parent.parent
+        self.assertIn("weather_tape_start!(weather_tape_file(Euphemia.RESULTS_DB_PATH[]))",
+                      (repo / "bin/daily_forecast.jl").read_text())
+        for wf in root.glob("*.yml"):
+            self.assertNotIn("WEATHER_TAPE", wf.read_text(), wf.name)
+        daily = yaml.safe_load((root / "daily-forecast.yml").read_text())
+        job = next(j for j in daily["jobs"].values()
+                   if any(st.get("name") == "Generate daily forecasts" for st in j.get("steps", [])))
+        gen = next(st for st in job["steps"] if st.get("name") == "Generate daily forecasts")
+        self.assertEqual(gen["env"]["EUPHEMIA_RESULTS_DB"], "${{ env.RUN_DIR }}/results.duckdb")
+        self.assertEqual(job["env"]["RUN_DIR"], "${{ github.workspace }}/run-local")
+        up = next(st for st in job["steps"] if st.get("name") == "Upload weather tape")
         self.assertEqual(up["with"]["name"], "weather-tape")
+        self.assertEqual(up["with"]["path"], "run-local/weather-tape.duckdb")
+        self.assertIn("hashFiles('run-local/weather-tape.duckdb')", up["if"])
 
     def test_shadow_inputs_name_the_writer_and_its_tape(self):
         src = self.state({z: entry() for z in ZONES}, {150: log(at="2026-12-05T08:20:00"), 200: log()}, presence())

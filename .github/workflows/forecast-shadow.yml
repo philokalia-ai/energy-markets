@@ -4,7 +4,7 @@ name: Forecast shadow (as-of re-run)
 # today's lead-1 slices are re-run from the state that was PUBLISHED by their issue time (bin/asof_replay.jl: the
 # real daily_forecast.jl main(), the clock pinned to the issue, the as-of rule on the extract) and compared with
 # what was published (bin/forecast_health.py --shadow). The re-run reads the weather the live run read: the writer
-# run's weather tape (daily-forecast.yml, EUPHEMIA_WEATHER_TAPE), with open-meteo itself unreachable, so a drift is
+# run's weather tape (the `weather-tape` artifact of daily-forecast.yml), with open-meteo unreachable, so a drift is
 # never a newer weather vintage. A drift means the live run read another state than the one published by its issue:
 # rows stamped before the issue but ingested after it, an ETL race, a fill that missed a table. It is never compared
 # with settled prices, so a model weakness the re-run shares does not alarm.

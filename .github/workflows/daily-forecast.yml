@@ -149,8 +149,6 @@ jobs:
           EUPHEMIA_DUCKDB_READONLY: "true"
           EUPHEMIA_RESULTS_DB: ${{ env.RUN_DIR }}/results.duckdb
           EUPHEMIA_RESULTS_WRITABLE: "true"
-          # every open-meteo answer the run used, for the daily shadow's re-run (bin/weather_duckdb.jl)
-          EUPHEMIA_WEATHER_TAPE: ${{ env.RUN_DIR }}/weather-tape.duckdb
         run: |
           PROFILE="${{ github.event.inputs.run_profile || 'pregate' }}"
           # the profile's environment (one source with measure-duckdb-path.yml); the pre-gate run degrades the
@@ -249,6 +247,8 @@ jobs:
           retention-days: 7
 
       # the weather this run's forecast read (forecast-shadow.yml re-runs the published slice on it)
+      # every open-meteo answer the forecast used, which daily_forecast.jl keeps next to its results DuckDB
+      # (bin/weather_duckdb.jl), for the daily shadow's re-run (forecast-shadow.yml)
       - name: Upload weather tape
         if: ${{ !cancelled() && hashFiles('run-local/weather-tape.duckdb') != '' }}
         uses: actions/upload-artifact@v4
