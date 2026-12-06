@@ -248,14 +248,16 @@ jobs:
 
       # the weather this run's forecast read (forecast-shadow.yml re-runs the published slice on it)
       # every open-meteo answer the forecast used, which daily_forecast.jl keeps next to its results DuckDB
-      # (bin/weather_duckdb.jl), for the daily shadow's re-run (forecast-shadow.yml)
+      # (bin/weather_duckdb.jl), for the daily shadow's re-run (forecast-shadow.yml) and the as-of history
+      # (asof-history.yml: every history day is re-run on its writer's tape, so a tape is kept as long as the
+      # history reaches back: 90 days)
       - name: Upload weather tape
         if: ${{ !cancelled() && hashFiles('run-local/weather-tape.duckdb') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: weather-tape
           path: run-local/weather-tape.duckdb
-          retention-days: 7
+          retention-days: 90
 
       # Scoring/export/publish run even when the forecast step failed
       # (!cancelled()): whatever slices DID land — or landed in an earlier run

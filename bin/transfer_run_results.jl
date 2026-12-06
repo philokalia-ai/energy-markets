@@ -28,6 +28,10 @@
 #                          timeout, as ensure_q15_columns did), then UPDATE … FROM the stage.
 #        score_restore     forecast_scores_snapshot.jl restore: snapshot values + scored_at back, only where the
 #                          row's scored_at is still the campaign's (UPDATE … FROM the stage … AND scored_at = …).
+#        history_slice     the as-of physics history (bin/asof_replay.jl --history, docs/asof-history.md): the
+#                          identity's slice in simulations.forecast_history (created on first use) DELETEd, then
+#                          INSERT … SELECT from the stage; refused if a staged row is outside the slice or not
+#                          after its issue. forecast_prices is never touched by it.
 #      Any RAISE aborts the whole block: Postgres is unchanged.
 #   3. The staging tables are dropped (always), then the ops are marked done in the results DuckDB.
 #
@@ -120,6 +124,10 @@ function stage_select(con, kind, op_id, p)
     elseif kind == "score_restore"
         sel = "SELECT $(join(SCORE_PK, ", ")), $(join(SCORE_HOURLY, ", ")), reset_tag, snapshot_scored_at, " *
               "campaign_scored_at FROM r.simulations.transfer_score_restore WHERE transfer_op_id = $op_id"
+    elseif kind == "history_slice"
+        sel = "SELECT identity, market_date, CAST(date_time_utc AS TIMESTAMPTZ) AS date_time_utc, bidding_zone, " *
+              "price_eur_mwh, CAST(prediction_made_utc AS TIMESTAMPTZ) AS prediction_made_utc, lead_days, code_version, " *
+              "input_mode, resolution_code FROM r.simulations.transfer_history_rows WHERE transfer_op_id = $op_id"
     elseif kind == "score_q15"
         score_keys!(con, p)
         sel = "SELECT $(join(SCORE_PK, ", ")), $(join(first.(SCORE_Q15), ", ")) FROM r.simulations.forecast_scores " *
@@ -264,7 +272,35 @@ function plpgsql_score_q15(op_id, p, st)
     return String(take!(b))
 end
 
-const PLPGSQL = Dict("forecast_slice" => plpgsql_forecast_slice, "input_corrections" => plpgsql_input_corrections,
+const HISTORY_COLS = "identity, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc, lead_days, " *
+                     "code_version, input_mode, resolution_code"
+
+"""history_slice (bin/asof_replay.jl --history; docs/asof-history.md): the as-of re-run of one slice under one physics
+identity replaces that identity's slice in simulations.forecast_history (created here on first use). Never touches
+forecast_prices: the live record and its scores are not the history's."""
+function plpgsql_history_slice(op_id, p, st)
+    id = String(p["identity"]); occursin(r"^[0-9a-f]{12,40}$", id) || error("op $op_id: bad identity $(repr(id))")
+    md = Date(p["market_date"]); lead = Int(p["lead_days"]); mode = String(p["input_mode"])
+    who = "op $op_id (history $id $md lead=$lead mode=$mode)"
+    slice = "identity = $(lit(id)) AND market_date = $(lit(md)) AND lead_days = $(lit(lead)) AND input_mode = $(lit(mode))"
+    return """
+      -- $who: history_slice
+      CREATE TABLE IF NOT EXISTS simulations.forecast_history (
+        identity text NOT NULL, market_date date NOT NULL, date_time_utc timestamptz NOT NULL, bidding_zone text NOT NULL,
+        price_eur_mwh double precision NOT NULL, prediction_made_utc timestamptz NOT NULL, lead_days int NOT NULL,
+        code_version int NOT NULL, input_mode text NOT NULL, resolution_code text NOT NULL,
+        built_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (identity, date_time_utc, bidding_zone, lead_days, input_mode));
+      IF NOT EXISTS (SELECT 1 FROM $st) THEN RAISE EXCEPTION '$who: REFUSING, no rows staged'; END IF;
+      IF EXISTS (SELECT 1 FROM $st WHERE NOT ($slice) OR date_time_utc <= prediction_made_utc) THEN
+        RAISE EXCEPTION '$who: REFUSING, a staged row is outside the slice or at or before its issue';
+      END IF;
+      DELETE FROM simulations.forecast_history WHERE $slice;
+      INSERT INTO simulations.forecast_history ($HISTORY_COLS) SELECT $HISTORY_COLS FROM $st;
+    """
+end
+
+const PLPGSQL = Dict("forecast_slice" => plpgsql_forecast_slice, "history_slice" => plpgsql_history_slice, "input_corrections" => plpgsql_input_corrections,
                      "score_upsert" => plpgsql_score_upsert, "score_q15" => plpgsql_score_q15,
                      "score_restore" => plpgsql_score_restore)
 
