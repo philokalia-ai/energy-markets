@@ -196,6 +196,9 @@ jobs:
       - name: The lag-1 weather vintage
         if: ${{ matrix.weather == 'lag1' }}
         env:
+          EUPHEMIA_DATA_STORE: duckdb   # the exporter loads Euphemia: the extract, read-only, never Postgres
+          EUPHEMIA_DUCKDB_PATH: ${{ env.EXTRACT }}
+          EUPHEMIA_DUCKDB_READONLY: "true"
           WEATHER_VINTAGES_OUT: ${{ github.workspace }}/tapes/${{ matrix.day }}/lag1-weather.duckdb
           WEATHER_VINTAGES_URL: "http://open-meteo.weather.svc.cluster.local/v1/forecast"
           WEATHER_VINTAGES_LAGS: "1"
