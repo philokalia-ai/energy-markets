@@ -37,8 +37,8 @@ const _UNITS_OF_ZONES = "SELECT generation_unit_code FROM entsoe.production_and_
 The clearing path's input tables (record and forecast). Lookbacks (days) from the readers:
 load/RES forecasts and ATC/JAO: the delivery day plus the trailing windows the readers use
 (trailing Day-ahead ATC 7 d, RES baseline, analogue features); actual load 400 (:v3 analogue
-days, 365); physical flows 400 (366-day demonstrated capability, 365-day boundary flows,
-net-import lags/analogues); aggregated generation 400 (365-day hydro availability, 30-day p95,
+days, 365); physical flows 400 (366-day demonstrated capability, 31-day physically connected pairs,
+365-day boundary flows, net-import lags/analogues); aggregated generation 400 (365-day hydro availability, 30-day p95,
 14-day pump profile); per-unit generation 75 (60-day recent generation from the feed bound,
 7-day stale override, 7-day feed probe) plus the stale-feed extension.
 cv46 (re-audited 2026-11-24, no window change): the Nordic water value reads physical_flows over

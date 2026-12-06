@@ -803,6 +803,23 @@ function _subzones_of(aggregate::String, footprint)
 end
 
 """
+    _physically_connected_pairs(date) -> Set{Tuple{String,String}}
+
+Directed bidding-zone pairs with physical flows reported in `entsoe.physical_flows` over the 31 days before
+`date - 1` (all published at the D-1 gate); both ends bidding-zone area types.
+"""
+function _physically_connected_pairs(date::Date)
+    df = safe_sql2df("""
+        SELECT DISTINCT out_area_map_code AS s, in_area_map_code AS d
+        FROM entsoe.physical_flows
+        WHERE date_time_utc >= ((\$1::date - 32)::timestamp AT TIME ZONE 'UTC')
+          AND date_time_utc < ((\$1::date - 1)::timestamp AT TIME ZONE 'UTC')
+          AND in_area_type_code LIKE 'BZN%' AND out_area_type_code LIKE 'BZN%'
+        """, [date])
+    return Set{Tuple{String,String}}((String(r.s), String(r.d)) for r in eachrow(df))
+end
+
+"""
 Scale JAO border capacities using factors calculated from the original rows.
 
 A directed border participates in both its source's outgoing limit and its
@@ -952,10 +969,18 @@ function _create_transfer_capacity_enriched(date::Date, bidding_zones::Vector{St
         push!(rows, (source_zone=r.source_zone, sink_zone=r.sink_zone,
                      time_period=Int(r.time_period), capacity=capacity))
     end
-    # borders JAO publishes that the implicit table does not carry at all
+    # borders JAO publishes that the implicit table does not carry at all — only where the two zones are
+    # physically connected. JAO also publishes maxBEX between Core hubs that share no border (FR-HU, DE_LU-RO, ...:
+    # 76 directed pairs). An exchange between them loads the network elements of the borders in between, so it is
+    # not a link of its own; counted as one it also entered the hub net-position scaling below, which then cut every
+    # real Core border to 9-35 % of its maxBEX (DE_LU islanded at the cap on 2026-12-03, scarcity-1205). Physically
+    # connected = bidding-zone physical flows reported over the trailing 31 published days; this keeps the JAO-only
+    # real borders (FI-NO4, DE_LU-SE4).
+    phys_pairs = _physically_connected_pairs(date)
     for ((s, d, tp), mw) in jao
         (s in fpset && d in fpset) || continue
         (s, d) in imp_pairs && continue
+        (s, d) in phys_pairs || continue
         push!(rows, (source_zone=s, sink_zone=d, time_period=tp, capacity=mw))
         n_jao_added += 1
     end
