@@ -83,6 +83,13 @@ const _RUN_RESULTS_DDL = [
         created_at TIMESTAMP NOT NULL, done_at TIMESTAMP, outcome VARCHAR)""",
     # One random id per results DuckDB: the transfer records (run_uuid, op_id) in Postgres inside its own
     # transaction, so an op is applied exactly once even if the local done marks are lost.
+    # Rows of a history_slice op (bin/asof_replay.jl --history): the as-of physics history of one physics identity
+    # (docs/asof-history.md), bound for simulations.forecast_history, never for forecast_prices.
+    """CREATE TABLE IF NOT EXISTS results_db.simulations.transfer_history_rows (
+        transfer_op_id BIGINT NOT NULL, identity VARCHAR NOT NULL, market_date DATE NOT NULL,
+        date_time_utc TIMESTAMP NOT NULL, bidding_zone VARCHAR NOT NULL, price_eur_mwh DOUBLE NOT NULL,
+        prediction_made_utc TIMESTAMP NOT NULL, lead_days INTEGER NOT NULL, code_version INTEGER NOT NULL,
+        input_mode VARCHAR NOT NULL, resolution_code VARCHAR NOT NULL)""",
     "CREATE TABLE IF NOT EXISTS results_db.simulations.transfer_meta (run_uuid VARCHAR NOT NULL)",
 ]
 
@@ -137,4 +144,50 @@ function results_transaction(f)
         try _results_exec("ROLLBACK") catch end
         rethrow()
     end
+end
+
+"""
+    close_replay_ops!() -> n
+
+An as-of replay (bin/asof_replay.jl) runs the live writers, which log their slices as pending transfer ops. A
+replay's slice is never a live write: mark every pending op done, outcome "asof replay: never transferred", so no
+transfer of this results DuckDB can apply it (bin/transfer_run_results.jl skips done ops).
+"""
+function close_replay_ops!()
+    ensure_run_results_tables!()
+    n = Int(_results_exec("SELECT COUNT(*) AS n FROM results_db.simulations.transfer_ops WHERE done_at IS NULL").n[1])
+    _results_exec("UPDATE results_db.simulations.transfer_ops SET done_at = now()::TIMESTAMP, " *
+                  "outcome = 'asof replay: never transferred' WHERE done_at IS NULL")
+    return n
+end
+
+"""
+    record_history_slices!(identity, issue) -> Vector{Int}
+
+The as-of history (docs/asof-history.md): log one pending `history_slice` op per (market_date, lead_days,
+input_mode) of the live (non-retro) forecast rows this run wrote at `issue`, with those rows copied to
+`transfer_history_rows` under the physics `identity` (bin/physics_identity.sh). The transfer replaces that
+identity's slice in simulations.forecast_history. Call after `close_replay_ops!`: these are then the results
+DuckDB's only pending ops. Returns the op ids.
+"""
+function record_history_slices!(identity::AbstractString, issue::DateTime)
+    occursin(r"^[0-9a-f]{12,40}$", identity) || throw(ArgumentError("bad physics identity $(repr(identity))"))
+    ensure_run_results_tables!()
+    slices = _results_exec("SELECT DISTINCT market_date, lead_days, input_mode FROM results_db.simulations.forecast_prices " *
+                           "WHERE prediction_made_utc = \$1 AND is_retro = false ORDER BY 1, 2, 3", Any[issue])
+    ids = Int[]
+    results_transaction() do
+        for r in eachrow(slices)
+            id = log_transfer_op!("history_slice", Dict("identity" => String(identity), "market_date" => string(r.market_date),
+                "lead_days" => Int(r.lead_days), "input_mode" => String(r.input_mode), "issue" => string(issue)))
+            _results_exec("""INSERT INTO results_db.simulations.transfer_history_rows
+                SELECT \$1, \$2, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc, lead_days,
+                       code_version, input_mode, resolution_code
+                FROM results_db.simulations.forecast_prices
+                WHERE prediction_made_utc = \$3 AND is_retro = false AND market_date = \$4 AND lead_days = \$5
+                  AND input_mode = \$6""", Any[id, String(identity), issue, r.market_date, Int(r.lead_days), String(r.input_mode)])
+            push!(ids, id)
+        end
+    end
+    return ids
 end

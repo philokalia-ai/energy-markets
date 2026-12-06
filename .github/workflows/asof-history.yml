@@ -1,0 +1,248 @@
+name: As-of physics history
+
+# The physics history (docs/asof-history.md): for every delivery day, the published product slot re-run as of its
+# issue (bin/asof_replay.jl: the real daily_forecast.jl main(), the clock pinned to the issue, the as-of rule on the
+# extract, the writer run's weather tape) on ONE commit's physics, written to simulations.forecast_history under that
+# commit's physics identity (bin/physics_identity.sh). The live record (forecast_prices) is never touched.
+#
+#   nightly   after the shadow: today's delivery day (the slice published yesterday), on main's physics.
+#   dispatch  a rebuild after a physics change: the days FROM..TO (default: the last 90) on main's physics. Days
+#             whose writer kept no weather tape (before 7 Dec 2026, or an expired artifact with no kept copy) are
+#             listed and skipped.
+# Tapes: every planned day's tape is re-uploaded as `tape-<day>` for 90 days (`rescue`), and the plan reads that
+# copy once the writer's own artifact has expired. Dispatched over the last 7 days at merge, it keeps every tape
+# uploaded before daily-forecast.yml kept them 90 days.
+#
+# Writes: only the `transfer` job holds the Postgres secret, under the `asof-history` environment (its protection
+# rules are the owner's: required reviewers make every write wait for approval). `plan` and `build` hold no secret:
+# they read the GitHub API, the public API, the extract on the runner's data volume and the writers' tapes.
+# Runner budget: a build day starts only outside the protected windows (06:00-08:30, 10:30-12:15 UTC) with 40 min to
+# spare; the transfer with 5 (bin/blackout_window.py). A day refused by the guard fails alone: dispatch its days again.
+on:
+  workflow_run:
+    workflows: ["Forecast shadow (as-of re-run)"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      from:
+        description: "First delivery day YYYY-MM-DD (empty = 89 days before TO)"
+        required: false
+        default: ""
+        type: string
+      to:
+        description: "Last delivery day YYYY-MM-DD (empty = today UTC)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: asof-history
+  cancel-in-progress: false
+
+jobs:
+  # the physics identity, and per day the published issue and its writer's weather tape (GitHub API, public API)
+  plan:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.plan.outputs.sha }}
+      identity: ${{ steps.plan.outputs.identity }}
+      days: ${{ steps.plan.outputs.days }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: The identity, the days, their issues and tapes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+        run: |
+          set -eo pipefail
+          sha=$(git rev-parse HEAD); identity=$(bash bin/physics_identity.sh)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"; echo "identity=$identity" >> "$GITHUB_OUTPUT"
+          TO="${TO:-$(date -u +%Y-%m-%d)}"
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then FROM="${FROM:-$(date -u -d "$TO - 89 days" +%Y-%m-%d)}"; else FROM="$TO"; fi
+          echo "### As-of history: physics identity \`$identity\` ($sha), delivery days $FROM..$TO" >> "$GITHUB_STEP_SUMMARY"
+          days="[]"; d="$FROM"
+          while [ "$(date -u -d "$d" +%s)" -le "$(date -u -d "$TO" +%s)" ]; do
+            mkdir -p "tapes/$d"
+            kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d") || kv=""
+            issue=$(sed -n 's/^PRODUCT_ISSUE=//p' <<<"$kv"); tape=$(sed -n 's/^PRODUCT_TAPE=//p' <<<"$kv")
+            src="its writer's run"
+            if [ -n "$issue" ] && [ -z "$tape" ]; then
+              # the writer's artifact has expired (7 days before this workflow): the copy an earlier run of this
+              # workflow kept (the `rescue` job below, 90 days), if any
+              rid=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tape-$d&per_page=100" \
+                      -q '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .workflow_run.id // empty') || rid=""
+              if [ -n "$rid" ] && gh run download "$rid" -R "$GITHUB_REPOSITORY" -n "tape-$d" -D "tapes/$d" \
+                   && [ -s "tapes/$d/product-weather-tape.duckdb" ]; then
+                tape="tapes/$d/product-weather-tape.duckdb"; src="the copy kept by run $rid"
+              fi
+            fi
+            if [ -n "$issue" ] && [ -n "$tape" ]; then
+              days=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + [{"day": sys.argv[2], "issue": sys.argv[3]}]))' "$days" "$d" "$issue")
+              echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
+            else
+              rm -rf "tapes/$d"
+              why=$([ -z "$issue" ] && echo "no published product slice" || echo "its writer kept no weather tape (or it expired)")
+              echo "- $d: skipped, $why" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            d=$(date -u -d "$d + 1 day" +%Y-%m-%d)
+          done
+          echo "days=$days" >> "$GITHUB_OUTPUT"
+      - name: Hand the tapes to the builds
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-tapes
+          path: tapes/
+          retention-days: 3
+          if-no-files-found: ignore
+
+  # every planned day's writer tape kept 90 days as `tape-<day>` (an artifact keeps the retention it was uploaded
+  # with: the writers' own tapes uploaded before daily-forecast.yml kept them 90 days expire after 7, and the plan
+  # above falls back to these copies). A re-plan of a day re-uploads it, so a tape in use never expires.
+  rescue:
+    needs: plan
+    if: ${{ needs.plan.outputs.days != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.days) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: history-tapes
+          path: tapes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tape-${{ matrix.day }}
+          path: tapes/${{ matrix.day }}/product-weather-tape.duckdb
+          retention-days: 90
+          if-no-files-found: error
+
+  # one day per job, no secret: the as-of re-run on the writer's tape, its history slice left in a results DuckDB
+  build:
+    needs: plan
+    if: ${{ needs.plan.outputs.days != '[]' }}
+    runs-on: energy-markets-k8s
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.days) }}
+    env:
+      JULIA_VERSION: "1.13.4"
+      JULIA_NUM_THREADS: 4
+      EXTRACT: /data/extracts/euphemia-live.duckdb
+      IDENTITY: ${{ needs.plan.outputs.identity }}
+      # the weather comes from the writer's tape only: open-meteo is unreachable to the re-run
+      EUPHEMIA_OPENMETEO_URL: "http://127.0.0.1:9/v1/forecast"
+      EUPHEMIA_OPENMETEO_ARCHIVE_URL: "http://127.0.0.1:9/v1/archive"
+      EUPHEMIA_OPENMETEO_PREVRUNS_URL: "http://127.0.0.1:9/v1/forecast"
+      EUPHEMIA_OPENMETEO_GAPFILL: "0"
+    steps:
+      - name: Checkout the planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Start only outside the protected windows
+        run: |
+          python3 bin/blackout_window.py 40 || { echo "::error::${{ matrix.day }} not built: a protected window is near; dispatch its days again later"; exit 1; }
+          test "$(bash bin/physics_identity.sh)" = "$IDENTITY" || { echo "::error::checkout is not the planned identity"; exit 1; }
+          test -s "$EXTRACT" || { echo "::error::no extract at $EXTRACT"; exit 1; }
+
+      - name: The writers' weather tapes
+        uses: actions/download-artifact@v4
+        with:
+          name: history-tapes
+          path: tapes
+
+      - name: Setup Julia
+        uses: julia-actions/setup-julia@v1
+        with:
+          version: ${{ env.JULIA_VERSION }}
+
+      - name: Install Julia dependencies
+        run: julia --project=. -e "using Pkg; isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add(); Pkg.instantiate(); Pkg.precompile()"
+
+      # the product slot as forecast-shadow.yml re-runs it: the lead1 profile at the published issue
+      - name: Re-run ${{ matrix.day }} as of ${{ matrix.issue }}
+        env:
+          EUPHEMIA_DATA_STORE: duckdb
+          EUPHEMIA_WEATHER_DUCKDB: ${{ github.workspace }}/tapes/${{ matrix.day }}/product-weather-tape.duckdb
+        run: |
+          eval "$(bash bin/forecast_profile_env.sh lead1 false)"
+          export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE EUPHEMIA_REQUIRE_JAO
+          export OPTIMIZER=highs SKIP_CLEAR=false FORCE_RERUN=false
+          julia --project=. bin/asof_replay.jl --extract "$EXTRACT" --issue "${{ matrix.issue }}" \
+            --results history/results.duckdb --work history/work --history "$IDENTITY"
+
+      - name: Hand the history slice to the transfer
+        uses: actions/upload-artifact@v4
+        with:
+          name: history-${{ matrix.day }}
+          path: history/results.duckdb
+          retention-days: 7
+
+  # the only job with the Postgres secret: each built day's history_slice ops, one transaction per day
+  transfer:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.outputs.days != '[]' }}
+    runs-on: energy-markets-k8s
+    environment: asof-history
+    timeout-minutes: 30
+    env:
+      JULIA_VERSION: "1.13.4"
+    steps:
+      - name: Checkout the planned commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Built days
+        uses: actions/download-artifact@v4
+        with:
+          pattern: history-2*
+          path: history
+
+      - name: Setup Julia
+        uses: julia-actions/setup-julia@v1
+        with:
+          version: ${{ env.JULIA_VERSION }}
+
+      - name: Install Julia dependencies
+        run: julia --project=. -e "using Pkg; isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add(); Pkg.instantiate(); Pkg.precompile()"
+
+      - name: Write the history slices
+        env:
+          ENERGY_CONN_STR: postgresql://${{ secrets.DB_USER }}:${{ secrets.DB_PASSWORD }}@${{ vars.DB_HOST }}:${{ vars.DB_PORT }}/${{ vars.DB_NAME }}
+          DAYS: ${{ needs.plan.outputs.days }}
+        run: |
+          python3 bin/blackout_window.py 5 || { echo "::error::transfer refused by the protected-window guard: nothing written; dispatch again"; exit 1; }
+          rc=0
+          for day in $(python3 -c 'import json,os; print(" ".join(d["day"] for d in json.loads(os.environ["DAYS"])))'); do
+            f="history/history-$day/results.duckdb"
+            if [ ! -s "$f" ]; then echo "- $day: not built (see its build job)" | tee -a "$GITHUB_STEP_SUMMARY"; rc=1; continue; fi
+            if julia --project=. bin/transfer_run_results.jl --results-db "$f"; then
+              echo "- $day: written" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- $day: transfer FAILED (Postgres unchanged for it)" | tee -a "$GITHUB_STEP_SUMMARY"; rc=1
+            fi
+          done
+          exit $rc

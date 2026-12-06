@@ -15,11 +15,15 @@
 # issue (`latest_actual_load_date`), and the clock (`now(UTC)`) to the issue.
 #
 # usage: julia --project=. bin/asof_replay.jl --extract PATH --issue YYYY-MM-DDTHH:MM:SS --results PATH --work DIR
-#                                             [--prices-csv PATH]
+#                                             [--prices-csv PATH] [--history IDENTITY]
 #   The caller sets the run profile's environment (bin/forecast_profile_env.sh). Writes only --results (a run-local
 #   results DuckDB, as the workflow's), a throwaway overlay in --work and, with --prices-csv, the lead-1 prices it
 #   wrote (zone, date_time_utc, price_eur_mwh; bin/forecast_health.py --shadow). The extract is attached READ_ONLY.
 #   Exits non-zero when main() wrote no forecast prices at the issue: an empty re-run is a failure, never a result.
+#   The live slices main() logs as transfer ops are closed ("never transferred"): a replay never writes the live
+#   record. With --history IDENTITY (bin/physics_identity.sh) the slices it wrote are logged as `history_slice` ops,
+#   the only pending ops of --results, for bin/transfer_run_results.jl to write to simulations.forecast_history: the
+#   as-of physics history (docs/asof-history.md, .github/workflows/asof-history.yml). It needs the writer's tape.
 #   EUPHEMIA_WEATHER_DUCKDB: the weather tape of the run being re-run (every daily_forecast.jl run keeps the open-meteo
 #   answers it used next to its results DuckDB; bin/weather_duckdb.jl), so the re-run reads the very weather the live
 #   run read and a drift is the network, outages or load inputs, never a newer weather vintage. A request the live
@@ -114,6 +118,17 @@ if abspath(PROGRAM_FILE) == @__FILE__
                                                   "WHERE prediction_made_utc = ?", [ISSUE]))).n
         n > 0 || error("AS-OF REPLAY issue=$(ISSUE): main() wrote no forecast prices — nothing was re-run")
         println("AS-OF REPLAY wrote $n forecast price rows")
+    end
+    # the slices main() logged are live writes of a past issue: never transferable from a replay's results DuckDB
+    println("AS-OF REPLAY closed $(Euphemia.close_replay_ops!()) live transfer op(s): never transferred")
+    if haskey(O, "history")
+        # the as-of history (docs/asof-history.md): only on the writer's own weather, never on a newer vintage
+        isempty(get(ENV, "EUPHEMIA_WEATHER_DUCKDB", "")) &&
+            error("--history needs the writer run's weather tape (EUPHEMIA_WEATHER_DUCKDB)")
+        ids = Euphemia.record_history_slices!(O["history"], ISSUE)
+        isempty(ids) && error("AS-OF REPLAY: no lead slice at the issue to record as history")
+        println("AS-OF REPLAY history: $(length(ids)) history_slice op(s) for identity $(O["history"]) " *
+                "(bin/transfer_run_results.jl writes them to simulations.forecast_history)")
     end
     if haskey(O, "prices-csv")
         con = Euphemia._duckdb_connection()
