@@ -66,10 +66,24 @@ published before the product slot (08:15–08:55 against an issue around 09:05),
 not on every day. ceres `jao.fetch_log.first_seen_at` (pankgeorg/ceres#741) records when rows first reached the
 store. Once it reaches the extract, the as-of rule uses it (a follow-up PR).
 
-## Not in this change
+## The reader
 
-- **The overlay's reader.** `bin/emit_tsfm_overlay.py` still reads `forecast_prices`. It should read
-  `forecast_history` for its own checkout's identity and refuse when that history is short. There must be no
-  fallback to the live rows, which would mix again.
+`bin/emit_tsfm_overlay.py --mode postsim` (`sim_from_db`) reads the sim covariate from two places:
+
+- **Days before D:** the history of its own checkout's identity (`HISTORY_SQL`).
+- **D itself:** D's live lead-1 vintages (`SIM_SQL`), because D's re-run does not exist yet at the overlay's issue.
+
+It refuses (ValueError, so the job fails) when the history lacks more than `HISTORY_GAP_DAYS` (3) of the window's
+market days: 60, or 87 for the `-phys` arm. It never falls back to the live rows. Such a day keeps its 06:30
+pre-gate overlay, as on any day the post-sim job fails.
+
+- **Cold start after a physics merge.** The new identity has no history until the rebuild has run (about 2.5 h,
+  outside the protected windows). A merge in the afternoon or evening, dispatched at once, loses no post-sim day.
+  A merge between about 05:20 and 10:40 UTC loses that day's.
+- **Before February 2027.** Tapes exist only from 7 Dec 2026, so no identity can cover 57 of 60 days before
+  2 Feb 2027 (84 of 87 before 1 Mar 2027 for the `-phys` arm). Until then the post-sim overlay refuses, unless the
+  owner orders the lag-1 backfill of the days before 7 Dec.
+
+## Not in this change
 - **Days before 7 Dec 2026.** Building them would need a second weather path (lag-1 vintages), so they are left
   out. The owner decides between waiting for 60 tape days and a one-off lag-1 backfill tagged as such.

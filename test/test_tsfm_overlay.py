@@ -475,18 +475,39 @@ class ProductionPathTest(unittest.TestCase):
                          ('GR', TIMESTAMPTZ '2026-11-14 22:00+00', 77.0, TIMESTAMPTZ '2026-11-17 01:00+00', 1, 'weather',
                           true, 'cv44-backfill-2026-11', TIMESTAMPTZ '2026-11-14 06:30+00'),
                          ('GR', TIMESTAMPTZ '2026-11-14 22:00+00', 88.0, TIMESTAMPTZ '2026-11-17 02:00+00', 1, 'weather',
-                          true, 'other-tag', TIMESTAMPTZ '2026-11-14 06:30+00')""")
+                          true, 'other-tag', TIMESTAMPTZ '2026-11-14 06:30+00'),
+                         ('GR', TIMESTAMPTZ '2026-11-13 22:00+00', 66.0, TIMESTAMPTZ '2026-11-13 09:00+00', 1, 'weather',
+                          false, NULL, NULL)""")   # a PAST day's live row: the history replaces it
+            # the as-of history (docs/asof-history.md): two days of this identity, one of another physics
+            c.execute("""CREATE TABLE simulations.forecast_history AS SELECT * FROM (VALUES
+                         ('aaaaaaaaaaaa', DATE '2026-11-14', TIMESTAMPTZ '2026-11-13 22:00+00', 'GR', 40.0,
+                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M'),
+                         ('aaaaaaaaaaaa', DATE '2026-11-13', TIMESTAMPTZ '2026-11-12 22:00+00', 'GR', 41.0,
+                          TIMESTAMPTZ '2026-11-12 09:05+00', 1, 46, 'weather', 'PT60M'),
+                         ('bbbbbbbbbbbb', DATE '2026-11-14', TIMESTAMPTZ '2026-11-13 22:00+00', 'GR', 99.0,
+                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M'))
+                         t(identity, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc,
+                           lead_days, code_version, input_mode, resolution_code)""")
             c.close()
             con = duckdb.connect()
             con.execute(f"ATTACH '{f}' AS pg (READ_ONLY)"); con.execute("USE pg")
             p = ov.prices_duckdb(con, "2026-11-15", ctx_hours=48)
             self.assertEqual(len(p), 2)                      # two hours of 15-min prices
             self.assertAlmostEqual(p.sort_values("t").price.iloc[0], 101.5)
-            s = ov.sim_from_db(con, "2026-11-15")
-            self.assertEqual(len(s), 1)                      # live row only: retro rows never read live
-            self.assertEqual(s.sim.iloc[0], 55.0)
-            self.assertEqual(s.t.iloc[0], pd.Timestamp("2026-11-14 22:00"))
-            self.assertEqual(s.made.iloc[0], pd.Timestamp("2026-11-14 09:00"))
+            s = ov.sim_from_db(con, "2026-11-15", days=2, identity="aaaaaaaaaaaa").sort_values("t")
+            # D: the live row only (retro rows never read live); the days before D: this identity's history only
+            # (not the past day's live row, not another identity's history)
+            self.assertEqual(s.sim.tolist(), [41.0, 40.0, 55.0])
+            self.assertEqual(s.t.iloc[-1], pd.Timestamp("2026-11-14 22:00"))
+            self.assertEqual(s.made.iloc[-1], pd.Timestamp("2026-11-14 09:00"))
+            self.assertEqual(s.made.iloc[1], pd.Timestamp("2026-11-13 09:05"))
+            self.assertEqual(ov.sim_known(s, "2026-11-15")[1], pd.Timestamp("2026-11-14 09:00"))
+            # 3 missing days of the window are tolerated (HISTORY_GAP_DAYS); a 4th refuses, never falls back
+            self.assertEqual(len(ov.sim_from_db(con, "2026-11-15", days=5, identity="aaaaaaaaaaaa")), 3)
+            with self.assertRaisesRegex(ValueError, "covers 2 of the 6 market days"):
+                ov.sim_from_db(con, "2026-11-15", days=6, identity="aaaaaaaaaaaa")
+            with self.assertRaisesRegex(ValueError, "covers 0 of the 60 market days"):
+                ov.sim_from_db(con, "2026-11-15", identity="cccccccccccc")   # a new physics: cold start
             r = ov.sim_from_retro(con, "cv44-backfill-2026-11", "2026-11-15")
             self.assertEqual(r.sim.tolist(), [77.0])         # that tag's retro row only: no live, no other tag
             self.assertEqual(r.made.iloc[0], pd.Timestamp("2026-11-14 06:30"))       # made = retro_of_utc
