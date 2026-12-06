@@ -7,7 +7,11 @@ name: As-of physics history
 #
 #   nightly   after the shadow: today's delivery day (the slice published yesterday), on main's physics.
 #   dispatch  a rebuild after a physics change: the days FROM..TO (default: the last 90) on main's physics. Days
-#             whose writer kept no weather tape (before 7 Dec 2026, or an expired artifact) are listed and skipped.
+#             whose writer kept no weather tape (before 7 Dec 2026, or an expired artifact with no kept copy) are
+#             listed and skipped.
+# Tapes: every planned day's tape is re-uploaded as `tape-<day>` for 90 days (`rescue`), and the plan reads that
+# copy once the writer's own artifact has expired. Dispatched over the last 7 days at merge, it keeps every tape
+# uploaded before daily-forecast.yml kept them 90 days.
 #
 # Writes: only the `transfer` job holds the Postgres secret, under the `asof-history` environment (its protection
 # rules are the owner's: required reviewers make every write wait for approval). `plan` and `build` hold no secret:
@@ -75,9 +79,20 @@ jobs:
             mkdir -p "tapes/$d"
             kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d") || kv=""
             issue=$(sed -n 's/^PRODUCT_ISSUE=//p' <<<"$kv"); tape=$(sed -n 's/^PRODUCT_TAPE=//p' <<<"$kv")
+            src="its writer's run"
+            if [ -n "$issue" ] && [ -z "$tape" ]; then
+              # the writer's artifact has expired (7 days before this workflow): the copy an earlier run of this
+              # workflow kept (the `rescue` job below, 90 days), if any
+              rid=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tape-$d&per_page=100" \
+                      -q '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .workflow_run.id // empty') || rid=""
+              if [ -n "$rid" ] && gh run download "$rid" -R "$GITHUB_REPOSITORY" -n "tape-$d" -D "tapes/$d" \
+                   && [ -s "tapes/$d/product-weather-tape.duckdb" ]; then
+                tape="tapes/$d/product-weather-tape.duckdb"; src="the copy kept by run $rid"
+              fi
+            fi
             if [ -n "$issue" ] && [ -n "$tape" ]; then
               days=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + [{"day": sys.argv[2], "issue": sys.argv[3]}]))' "$days" "$d" "$issue")
-              echo "- $d: issue $issue" >> "$GITHUB_STEP_SUMMARY"
+              echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
             else
               rm -rf "tapes/$d"
               why=$([ -z "$issue" ] && echo "no published product slice" || echo "its writer kept no weather tape (or it expired)")
@@ -93,6 +108,31 @@ jobs:
           path: tapes/
           retention-days: 3
           if-no-files-found: ignore
+
+  # every planned day's writer tape kept 90 days as `tape-<day>` (an artifact keeps the retention it was uploaded
+  # with: the writers' own tapes uploaded before daily-forecast.yml kept them 90 days expire after 7, and the plan
+  # above falls back to these copies). A re-plan of a day re-uploads it, so a tape in use never expires.
+  rescue:
+    needs: plan
+    if: ${{ needs.plan.outputs.days != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.days) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: history-tapes
+          path: tapes
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tape-${{ matrix.day }}
+          path: tapes/${{ matrix.day }}/product-weather-tape.duckdb
+          retention-days: 90
+          if-no-files-found: error
 
   # one day per job, no secret: the as-of re-run on the writer's tape, its history slice left in a results DuckDB
   build:
