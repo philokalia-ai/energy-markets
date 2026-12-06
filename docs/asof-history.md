@@ -57,8 +57,11 @@ the live row at cv46. Scores, the scoreboard and the public site never read it.
   spare. A day refused by the guard fails alone; dispatch it again.
 - **Duration.** One day takes 5–6 min at a 3.5 GB peak. 90 days on 4 pods take about 2.5 h plus setup.
 
-**Weather.** Tapes are kept 90 days (they were kept 7). Days whose writer kept no tape (before 7 Dec 2026, or an
-expired artifact) are skipped and listed, never re-run on another weather vintage. The history therefore starts
+**Weather.** Tapes are kept 90 days (they were kept 7). An artifact keeps the retention it was uploaded with, so
+the workflow's `rescue` job also re-uploads every planned day's tape as `tape-<day>` for 90 days. When the writer's
+own artifact has expired, the plan reads that copy. Dispatched over the last 7 days when this merges, it keeps the
+tapes uploaded before. Days with no tape at all (before 7 Dec 2026, or expired with no copy) are skipped and listed,
+never re-run on another weather vintage. The history therefore starts
 on 7 Dec 2026 and reaches the overlay's 60 days in early February 2027.
 
 **JAO.** Core JAO rows carry no publisher stamp and count as published at any issue. Since 4 Dec, Core has been
