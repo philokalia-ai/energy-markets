@@ -32,6 +32,11 @@ permissions:
   contents: read
   actions: read     # the run list, logs and presence artifacts of daily-forecast.yml
 
+# bash -eo pipefail: a gate that crashes inside `| tee` fails the step, so GATE-ERROR is posted
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: forecast-health-${{ inputs.slot || github.event.schedule }}
   cancel-in-progress: false
@@ -54,8 +59,8 @@ jobs:
         run: |
           python3 bin/forecast_health.py --slot "$SLOT" ${DAY:+--day "$DAY"} --out problems.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "problems=$(python3 -c 'import json; print(json.dumps(json.load(open("problems.json"))))')" \
-            >> "$GITHUB_OUTPUT"
+          problems=$(python3 -c 'import json; print(json.dumps(json.load(open("problems.json"))))')
+          echo "problems=$problems" >> "$GITHUB_OUTPUT"
 
       # silence must mean healthy: a gate that cannot run says so
       - name: Notify when the gate itself fails

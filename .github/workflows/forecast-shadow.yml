@@ -30,6 +30,11 @@ on:
 permissions:
   contents: read
 
+# bash -eo pipefail: a crash inside `| tee` fails the step instead of passing empty outputs on
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: forecast-shadow
   cancel-in-progress: false
@@ -154,6 +159,7 @@ jobs:
         id: compare
         if: ${{ !cancelled() }}
         run: |
+          mkdir -p "$SHADOW_DIR"   # absent when neither slot was re-run
           for slot in product reference; do
             f="$SHADOW_DIR/$slot.csv"; out="$SHADOW_DIR/$slot-problems.json"
             if [ "$slot" = product ]; then issue="$PRODUCT_ISSUE"; tape="$PRODUCT_TAPE"; else issue="$REFERENCE_ISSUE"; tape=x; fi
@@ -169,8 +175,9 @@ jobs:
               echo "SHADOW: $slot $DAY: $why" | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           done
-          echo "problems=$(python3 -c 'import json,sys; print(json.dumps(sum((json.load(open(f)) for f in sys.argv[1:]), [])))' \
-            "$SHADOW_DIR"/product-problems.json "$SHADOW_DIR"/reference-problems.json)" >> "$GITHUB_OUTPUT"
+          problems=$(python3 -c 'import json,sys; print(json.dumps(sum((json.load(open(f)) for f in sys.argv[1:]), [])))' \
+            "$SHADOW_DIR"/product-problems.json "$SHADOW_DIR"/reference-problems.json)
+          echo "problems=$problems" >> "$GITHUB_OUTPUT"
 
   # on a GitHub-hosted runner, so the shadow job itself carries no secret at all
   notify-failure:
