@@ -243,9 +243,14 @@ def shadow_inputs(src, slot, day, tape_dir):
     """What the shadow re-runs: the published slice's issue time, the run that wrote it, and that run's weather tape
     (the open-meteo answers it used: every daily_forecast.jl run keeps them, daily-forecast.yml uploads them) saved
     under `tape_dir`."""
-    _, entry = published(src, slot, day)
+    zones, entry = published(src, slot, day)
     made = [P(e["prediction_made_utc"]) for e in entry.values() if e.get("prediction_made_utc")]
     if not made:
+        # nothing published, or nothing answered: an API that answered for no zone is an error, never "not
+        # published" (asof-history.yml re-runs a day with no published product at the slot's nominal issue)
+        if not any(src.zone(z) is not None for z in zones):
+            raise RuntimeError(f"the forecast API answered for none of its {len(zones)} zones: "
+                               f"cannot tell whether {slot} {day} was published")
         return {"issue": "", "writer": "", "tape": ""}
     mode = collections.Counter(e["input_mode"] for e in entry.values()).most_common(1)[0][0]
     w = find_writer(src.runs(day, slot), day, mode, max(made))

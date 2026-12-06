@@ -23,6 +23,13 @@ published. A history day is the product slot re-run: the `lead1` profile at that
 weather tape of the run that wrote it. There is no other builder; `run_retro` reads the final store and is not
 as-of.
 
+**A day with no published product** is re-run at the slot's nominal issue, D-1 09:05 UTC (`NOMINAL_ISSUE_UTC` in the
+workflow; the lead1 slot has issued about 09:05 since 4 Dec 2026, and earlier products were issued 08:18–10:06).
+Everything else is the same rule: the same as-of mask, the same weather. Only days before the first tape can be
+built this way, because from then on no writer means no tape, and the day is skipped. An unreadable forecast API is
+not "no product": `bin/forecast_health.py` raises when no zone answers, and the plan skips and flags the day. The
+rows are not tagged apart; their `prediction_made_utc` is D-1 09:05:00.
+
 **One identity.** `bin/physics_identity.sh` names a commit's physics: a hash of `src/`, `bin/*.jl`,
 `bin/forecast_profile_env.sh`, `Project.toml`, `Manifest*.toml` and `data/`. A docs, web, workflow or Python change
 keeps it. The list is deliberately wide. A missed path would mix two physics in one history without anyone
@@ -112,7 +119,6 @@ pre-gate overlay, as on any day the post-sim job fails.
 - **Cold start after a physics merge.** The new identity has no history until the rebuild has run (about 2.5 h,
   outside the protected windows). A merge in the afternoon or evening, dispatched at once, loses no post-sim day.
   A merge between about 05:20 and 10:40 UTC loses that day's.
-- **Before the first tape.** Days 12 Sep–6 Dec 2026 are built from the lag-1 archive, so a rebuild covers both
-  windows at once. At D = 8 Dec the 60-day window lacks only 22 Oct. The 87-day `-phys` window lacks 2, 3 and
-  22 Oct, which had no published product: that is the overlay's limit of 3, so any further missing day in it
-  refuses `-phys` until those days age out (D = 30 Dec 2026 for 2–3 Oct, D = 18 Jan 2027 for 22 Oct).
+- **Before the first tape.** Days 12 Sep–6 Dec 2026 are built from the lag-1 archive. The three days with no
+  published product (2, 3 and 22 Oct) are built at the nominal issue, so a rebuild fills both windows at once with
+  no day missing.
