@@ -60,9 +60,25 @@ the live row at cv46. Scores, the scoreboard and the public site never read it.
 **Weather.** Tapes are kept 90 days (they were kept 7). An artifact keeps the retention it was uploaded with, so
 the workflow's `rescue` job also re-uploads every planned day's tape as `tape-<day>` for 90 days. When the writer's
 own artifact has expired, the plan reads that copy. Dispatched over the last 7 days when this merges, it keeps the
-tapes uploaded before. Days with no tape at all (before 7 Dec 2026, or expired with no copy) are skipped and listed,
-never re-run on another weather vintage. The history therefore starts
-on 7 Dec 2026 and reaches the overlay's 60 days in early February 2027.
+tapes uploaded before.
+
+The day decides the weather (`FIRST_TAPE_DAY` in `bin/asof_replay.jl`, 7 Dec 2026, the first product with a tape).
+There is no option:
+
+| delivery day | weather | tag (`forecast_history.weather`) |
+|---|---|---|
+| from 7 Dec 2026 | the writer's tape; if it expired with no kept copy, the day is skipped | `tape` |
+| before 7 Dec 2026 (no tape exists) | the lag-1 vintage: the GFS run of the day before, exported from the pipeline's open-meteo by `bin/export_weather_vintages.jl`, every request pinned to lag 1 (as the retro path) | `lag1` |
+
+`asof_replay.jl` refuses the other kind of file: a tape says `source = weather tape` in its metadata, an export
+does not.
+
+- **Accuracy.** Over 26 Nov–3 Dec, the live run's lag-0 weather against the replay's lag-1 (with the residual)
+  was worth −12.3 MAE [−27.2, +0.9] (livegap-1206). Lag-1 days are as-of and on one physics, but their weather is a
+  day older than the live run's.
+- **Ageing out.** The two kinds never cover the same day. The last lag-1 day (6 Dec) leaves the 60-day window on
+  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027. The overlay prints how many lag-1 days its
+  window holds.
 
 **JAO.** Core JAO rows carry no publisher stamp and count as published at any issue. Since 4 Dec, Core has been
 published before the product slot (08:15–08:55 against an issue around 09:05), so this is right on recent days but
@@ -83,10 +99,5 @@ pre-gate overlay, as on any day the post-sim job fails.
 - **Cold start after a physics merge.** The new identity has no history until the rebuild has run (about 2.5 h,
   outside the protected windows). A merge in the afternoon or evening, dispatched at once, loses no post-sim day.
   A merge between about 05:20 and 10:40 UTC loses that day's.
-- **Before February 2027.** Tapes exist only from 7 Dec 2026, so no identity can cover 57 of 60 days before
-  2 Feb 2027 (84 of 87 before 1 Mar 2027 for the `-phys` arm). Until then the post-sim overlay refuses, unless the
-  owner orders the lag-1 backfill of the days before 7 Dec.
-
-## Not in this change
-- **Days before 7 Dec 2026.** Building them would need a second weather path (lag-1 vintages), so they are left
-  out. The owner decides between waiting for 60 tape days and a one-off lag-1 backfill tagged as such.
+- **Before the first tape.** Days before 7 Dec 2026 are built on the lag-1 vintage, so a 90-day rebuild covers the
+  whole window from the start.
