@@ -68,7 +68,7 @@ There is no option:
 | delivery day | weather | tag (`forecast_history.weather`) |
 |---|---|---|
 | from 7 Dec 2026 | the writer's tape; if it expired with no kept copy, the day is skipped | `tape` |
-| before 7 Dec 2026 (no tape exists) | the lag-1 vintage: the GFS run of the day before, exported from the pipeline's open-meteo by `bin/export_weather_vintages.jl`, every request pinned to lag 1 (as the retro path) | `lag1` |
+| 12 Sep – 6 Dec 2026 (no tape exists) | the lag-1 vintage, the GFS run of the day before, from the lag-1 archive (below) | `lag1` |
 
 `asof_replay.jl` refuses the other kind of file: a tape says `source = weather tape` in its metadata, an export
 does not.
@@ -79,6 +79,19 @@ does not.
 - **Ageing out.** The two kinds never cover the same day. The last lag-1 day (6 Dec) leaves the 60-day window on
   D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027. The overlay prints how many lag-1 days its
   window holds.
+
+**The lag-1 archive.** One fixed file holds the lag-1 values the re-run reads (every cell × variable of
+`bin/export_weather_vintages.jl`) for 8 Sep–6 Dec 2026:
+- 8 Sep–6 Nov as the self-hosted open-meteo served them on 18 Nov;
+- 7 Nov–6 Dec exported from it on 7 Dec.
+
+The instance no longer serves the days before 6 Nov 2026 (it answers null), so this file is their only source. The
+workflow names it (`LAG1_ARCHIVE`) and pins its sha256 (`LAG1_ARCHIVE_SHA256`).
+- **Each lag-1 build job** copies it from the runner server's read-only `/opt/euphemia` and checks the sum. A
+  missing or different file fails that day; nothing calls open-meteo.
+- **The first day it serves** is its first day + 4 (a re-run reads D-4..D), 12 Sep 2026. The plan skips earlier days.
+- **The owner copies it once** to `/opt/euphemia/data/asof-history/` on the runner server. It can be deleted after
+  D = 4 Mar 2027, when no lag-1 day is read any more.
 
 **JAO.** Core JAO rows carry no publisher stamp and count as published at any issue. Since 4 Dec, Core has been
 published before the product slot (08:15–08:55 against an issue around 09:05), so this is right on recent days but
@@ -99,8 +112,7 @@ pre-gate overlay, as on any day the post-sim job fails.
 - **Cold start after a physics merge.** The new identity has no history until the rebuild has run (about 2.5 h,
   outside the protected windows). A merge in the afternoon or evening, dispatched at once, loses no post-sim day.
   A merge between about 05:20 and 10:40 UTC loses that day's.
-- **Before the first tape.** Days before 7 Dec 2026 are built on the lag-1 vintage. The self-hosted open-meteo
-  answers null for every hour before 6 Nov 2026 04:00 UTC: it dropped its rebuilt history after 18 Nov. The
-  export still exits 0 there, and the re-run of such a day fails loudly (no zone eligible, 0 rows). As it stands, a
-  rebuild therefore covers 11 Nov 2026 on (the export reaches back to D-4). The overlay's 60 days are then reached
-  on D = 7 Jan 2027 and its 87 days on D = 3 Feb 2027. Where the earlier days could come from is open (#502).
+- **Before the first tape.** Days 12 Sep–6 Dec 2026 are built from the lag-1 archive, so a rebuild covers both
+  windows at once. At D = 8 Dec the 60-day window lacks only 22 Oct. The 87-day `-phys` window lacks 2, 3 and
+  22 Oct, which had no published product: that is the overlay's limit of 3, so any further missing day in it
+  refuses `-phys` until those days age out (D = 30 Dec 2026 for 2–3 Oct, D = 18 Jan 2027 for 22 Oct).
