@@ -117,7 +117,9 @@ class Live:
         self.api, self.repo, self._cache = api.rstrip("/"), repo, {}
 
     def _get(self, path):
-        with urllib.request.urlopen(f"{self.api}/v1/{path}", timeout=60) as r:
+        # the API's edge answers 403 to urllib's default User-Agent
+        req = urllib.request.Request(f"{self.api}/v1/{path}", headers={"User-Agent": "euphemia-forecast-health"})
+        with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
 
     def zones(self):
