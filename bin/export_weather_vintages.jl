@@ -25,6 +25,10 @@
 #   load pack cities, ML geom cities       temperature_2m, shortwave_radiation   (fetch_load_weather)
 # each with the lag's suffix, queried in ≤50-cell batches with the fetchers' URL shape.
 # Resumable: every chunk is one transaction (values + per-cell coverage + a log row);
+# A requested day the instance answers with nulls only (every cell × variable × hour) is an
+# error, and nothing of that chunk is written: it does not serve that day (the self-hosted
+# instance dropped everything before 6 Nov 2026 after 18 Nov), and a file covering it would
+# read as nulls. Partly null days are written and logged (n_null), as before.
 # a rerun skips a chunk only when it is logged without nulls AND the coverage table still
 # covers every requested cell × variable for all its days (a changed footprint or an
 # overlapping refill makes it refetch). One file holds one model: resuming into a file
@@ -126,6 +130,17 @@ function write_weather_chunk!(con, d0::Date, d1::Date, lag::Int, sfx_vars::Abstr
     end
 end
 
+"""
+    all_null_days(rows, d0, d1) -> Vector{Date}
+
+The days of d0..d1 with no value at all in a fetched chunk: every requested cell × variable
+answered null on every hour of them. Pure.
+"""
+function all_null_days(rows, d0::Date, d1::Date)
+    have = Set(Date.(rows.time_utc))
+    return [d for d in d0:Day(1):d1 if !(d in have)]
+end
+
 "Fetch one chunk (all batches, `ntasks` concurrent) → merged rows. Network only."
 function fetch_weather_chunk(base, batches, sfx, d0, d1, models; ntasks::Int=8, get_fn=_openmeteo_get)
     hours = openmeteo_request_hours(d0, d1)
@@ -214,6 +229,10 @@ function export_weather_vintages(start::Date, stop::Date;
                 else
                     t = time()
                     rows = fetch_weather_chunk(base, batches, sfx, d0, d1, models; ntasks, get_fn)
+                    dead = all_null_days(rows, d0, d1)
+                    isempty(dead) || error("$base answered null for every cell × variable × hour of lag $lag on " *
+                        "$(length(dead)) day(s) ($(first(dead))..$(last(dead))): it does not serve them. " *
+                        "Nothing of $d0..$d1 was written.")
                     write_weather_chunk!(con, d0, d1, lag, sfx_vars, rows, cellvars; source=base, models)
                     n = length(rows.value)
                     println("  $d0..$d1 lag $lag: values=$n null=$(rows.n_null) " *
