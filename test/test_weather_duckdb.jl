@@ -217,6 +217,41 @@ end
     rm(dir; recursive=true, force=true)
 end
 
+@testset "weather vintage export: a day answered all null is an error" begin
+    # the instance serves 2026-09-15 on, nothing before (as the self-hosted one now does before 6 Nov 2026)
+    stub(u) = begin
+        r = parse_openmeteo_request(u)
+        hs = openmeteo_request_hours(Date(r.start_date), Date(r.end_date))
+        synthesize_openmeteo_json(r.latstr, r.lonstr, r.hourly, hs,
+            (k, v, h) -> Date(h) < Date(2026, 9, 15) ? nothing : (Date(h) == Date(2026, 9, 15) && hour(h) < 4 ? nothing : 10.0))
+    end
+    one = Dict((48.0, 17.0) => ["temperature_2m"], (50.0, 10.0) => ["temperature_2m"])
+    run_(p, a, b) = redirect_stdout(devnull) do
+        export_weather_vintages(Date(a), Date(b); out=p, base="http://127.0.0.1:9/v1/forecast", ntasks=1, lags=[1],
+                                chunk_days=3, get_fn=stub, cell_vars=one)
+    end
+    q(p, sql) = let db = DuckDB.DB(p; readonly=true), con = DBInterface.connect(db)
+        try Tables_rows(DBInterface.execute(con, sql)) finally DBInterface.close!(con); DuckDB.close(db) end
+    end
+    @test all_null_days((time_utc=DateTime[DateTime(2026, 9, 14, 5)],), Date(2026, 9, 13), Date(2026, 9, 15)) ==
+          [Date(2026, 9, 13), Date(2026, 9, 15)]
+    dir = mktempdir()
+    p = joinpath(dir, "dead.duckdb")
+    err = try run_(p, "2026-09-12", "2026-09-17"); nothing catch e; e end
+    @test err isa ErrorException && occursin("3 day(s) (2026-09-12..2026-09-14)", err.msg)
+    @test q(p, "SELECT count(*) FROM weather_vintages_coverage") == [(0,)]       # nothing of the chunk written
+    @test q(p, "SELECT count(*) FROM weather_vintages_chunks") == [(0,)]
+    # days the instance serves export as before, a partly null day (15 Sep before 04:00) included
+    run_(p, "2026-09-15", "2026-09-17")
+    @test q(p, "SELECT count(*), sum(n_null) FROM weather_vintages_chunks") == [(1, 2 * 4)]
+    @test q(p, "SELECT count(*) FROM weather_vintages") == [(2 * (72 - 4),)]
+    # a chunk with one dead day among served ones is refused whole
+    err = try run_(p, "2026-09-14", "2026-09-16"); nothing catch e; e end
+    @test err isa ErrorException && occursin("1 day(s) (2026-09-14..2026-09-14)", err.msg)
+    @test q(p, "SELECT count(*) FROM weather_vintages_chunks") == [(1,)]
+    rm(dir; recursive=true, force=true)
+end
+
 @testset "weather tape: the live run's answers, replayed" begin
     dir = mktempdir()
     tape = weather_tape_file(joinpath(dir, "results.duckdb"))   # next to the run's results DuckDB
