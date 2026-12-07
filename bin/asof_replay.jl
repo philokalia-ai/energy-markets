@@ -24,11 +24,51 @@
 #   record. With --history IDENTITY (bin/physics_identity.sh) the slices it wrote are logged as `history_slice` ops,
 #   the only pending ops of --results, for bin/transfer_run_results.jl to write to simulations.forecast_history: the
 #   as-of physics history (docs/asof-history.md, .github/workflows/asof-history.yml). It needs the writer's tape.
+#   Weather by the day (FIRST_TAPE_DAY): a lead-1 day before the first tape reads the lag-1 vintage export (every
+#   request pinned to lag 1) and its history rows say weather = 'lag1'; from that day on only the writer's tape.
 #   EUPHEMIA_WEATHER_DUCKDB: the weather tape of the run being re-run (every daily_forecast.jl run keeps the open-meteo
 #   answers it used next to its results DuckDB; bin/weather_duckdb.jl), so the re-run reads the very weather the live
 #   run read and a drift is the network, outages or load inputs, never a newer weather vintage. A request the live
 #   run did not make fails loudly. Answered from that file, the re-run makes no HTTP request and keeps no tape itself.
 using DuckDB, Dates
+
+"""
+The first delivery day whose product writer kept a weather tape (#496: every run keeps one). A re-run of an earlier
+day has no tape to read, and its as-of weather is the lag-1 vintage: the GFS run of the day before, exported from the
+pipeline's open-meteo by bin/export_weather_vintages.jl (`WEATHER_VINTAGES_LAGS=1`), every request pinned to lag 1.
+From this day on the weather is the writer's tape and nothing else. The day decides; nothing else does.
+.github/workflows/asof-history.yml reads this line.
+"""
+const FIRST_TAPE_DAY = Date("2026-12-07")
+
+"""
+    asof_weather(issue, weather_file) -> "tape" | "lag1"
+
+The weather an as-of re-run of the lead-1 day of `issue` reads (see FIRST_TAPE_DAY), checked against the file it is
+given (EUPHEMIA_WEATHER_DUCKDB; a tape says `source = weather tape` in weather_vintages_meta, an export does not).
+"""
+function asof_weather(issue::DateTime, wx::AbstractString)
+    day = Date(issue) + Day(1)
+    kind = day < FIRST_TAPE_DAY ? "lag1" : "tape"
+    isempty(wx) && kind == "lag1" &&
+        error("$day is before the first tape ($FIRST_TAPE_DAY): its re-run needs the lag-1 vintage export " *
+              "(EUPHEMIA_WEATHER_DUCKDB; bin/export_weather_vintages.jl)")
+    isempty(wx) && return kind
+    con = DBInterface.connect(DuckDB.DB, ":memory:")
+    src = try
+        DBInterface.execute(con, "ATTACH '$(replace(wx, "'" => "''"))' AS wx (READ_ONLY)")
+        r = collect(DBInterface.execute(con, "SELECT value FROM wx.weather_vintages_meta WHERE key = 'source'"))
+        isempty(r) ? "" : String(r[1].value)
+    finally
+        DBInterface.close!(con)
+    end
+    if kind == "tape" && src != "weather tape"
+        error("$day has a writer's tape (from $FIRST_TAPE_DAY on): $wx is not one (source $(repr(src)))")
+    elseif kind == "lag1" && src == "weather tape"
+        error("$day is before the first tape ($FIRST_TAPE_DAY): its weather is the lag-1 vintage export, not a tape")
+    end
+    return kind
+end
 
 """
     asof_predicate(schema, table, issue) -> String
@@ -88,6 +128,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     const O = parse_cli(ARGS)
     const ISSUE = DateTime(O["issue"])
     mkpath(O["work"])
+    const WEATHER = asof_weather(ISSUE, get(ENV, "EUPHEMIA_WEATHER_DUCKDB", ""))
     const OVL = asof_overlay(O["extract"], joinpath(O["work"], "asof-overlay.duckdb"), ISSUE)
     # the overlay is the run's input store (writable only because DuckDB views need a writable catalog; the extract
     # stays READ_ONLY under it); every result goes to the results DuckDB, as in the workflow
@@ -108,8 +149,12 @@ if abspath(PROGRAM_FILE) == @__FILE__
     include(joinpath(@__DIR__, "daily_forecast.jl"))
     emit_input_corrections!(day::Date; dry_run::Bool=false) = 0   # the corrections stored by the issue (as-of view)
     latest_actual_load_date() = Date(ISSUE) - Day(1)       # the realized horizon at the issue
+    if WEATHER == "lag1"   # before the first tape: every weather request at the lag-1 vintage (as the retro path)
+        vintage_groups(first_utc::Date, last_utc::Date, candidates::AbstractSet{Date}; asof::Date=Date(now(UTC)),
+                       fixed_lag::Union{Nothing,Int}=nothing) = Tuple{Vector{Date},Int}[(collect(first_utc:Day(1):last_utc), 1)]
+    end
     println("AS-OF REPLAY issue=$(ISSUE) now(UTC)=$(now(UTC)) INPUT_MODE=$(INPUT_MODE) extract=$(O["extract"]) " *
-            "weather=$(get(ENV, "EUPHEMIA_WEATHER_DUCKDB", "(none)"))")
+            "weather=$(get(ENV, "EUPHEMIA_WEATHER_DUCKDB", "(none)")) ($WEATHER)")
     main()
     # A re-run that wrote no prices has re-run nothing (e.g. a weather file the run refused, a day skipped): fail, so
     # the shadow and the history builder never take an empty re-run for a comparison or a history day.
@@ -124,8 +169,8 @@ if abspath(PROGRAM_FILE) == @__FILE__
     if haskey(O, "history")
         # the as-of history (docs/asof-history.md): only on the writer's own weather, never on a newer vintage
         isempty(get(ENV, "EUPHEMIA_WEATHER_DUCKDB", "")) &&
-            error("--history needs the writer run's weather tape (EUPHEMIA_WEATHER_DUCKDB)")
-        ids = Euphemia.record_history_slices!(O["history"], ISSUE)
+            error("--history needs the writer run's weather tape (EUPHEMIA_WEATHER_DUCKDB)")   # (lag1: checked above)
+        ids = Euphemia.record_history_slices!(O["history"], ISSUE, WEATHER)
         isempty(ids) && error("AS-OF REPLAY: no lead slice at the issue to record as history")
         println("AS-OF REPLAY history: $(length(ids)) history_slice op(s) for identity $(O["history"]) " *
                 "(bin/transfer_run_results.jl writes them to simulations.forecast_history)")

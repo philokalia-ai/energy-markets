@@ -89,7 +89,7 @@ const _RUN_RESULTS_DDL = [
         transfer_op_id BIGINT NOT NULL, identity VARCHAR NOT NULL, market_date DATE NOT NULL,
         date_time_utc TIMESTAMP NOT NULL, bidding_zone VARCHAR NOT NULL, price_eur_mwh DOUBLE NOT NULL,
         prediction_made_utc TIMESTAMP NOT NULL, lead_days INTEGER NOT NULL, code_version INTEGER NOT NULL,
-        input_mode VARCHAR NOT NULL, resolution_code VARCHAR NOT NULL)""",
+        input_mode VARCHAR NOT NULL, resolution_code VARCHAR NOT NULL, weather VARCHAR NOT NULL)""",
     "CREATE TABLE IF NOT EXISTS results_db.simulations.transfer_meta (run_uuid VARCHAR NOT NULL)",
 ]
 
@@ -162,16 +162,18 @@ function close_replay_ops!()
 end
 
 """
-    record_history_slices!(identity, issue) -> Vector{Int}
+    record_history_slices!(identity, issue, weather) -> Vector{Int}
 
 The as-of history (docs/asof-history.md): log one pending `history_slice` op per (market_date, lead_days,
 input_mode) of the live (non-retro) forecast rows this run wrote at `issue`, with those rows copied to
 `transfer_history_rows` under the physics `identity` (bin/physics_identity.sh). The transfer replaces that
 identity's slice in simulations.forecast_history. Call after `close_replay_ops!`: these are then the results
-DuckDB's only pending ops. Returns the op ids.
+DuckDB's only pending ops. `weather` says what the re-run read (bin/asof_replay.jl `asof_weather`): "tape" (the
+writer's) or "lag1" (the lag-1 vintage, a day before the first tape). Returns the op ids.
 """
-function record_history_slices!(identity::AbstractString, issue::DateTime)
+function record_history_slices!(identity::AbstractString, issue::DateTime, weather::AbstractString)
     occursin(r"^[0-9a-f]{12,40}$", identity) || throw(ArgumentError("bad physics identity $(repr(identity))"))
+    weather in ("tape", "lag1") || throw(ArgumentError("weather must be tape or lag1, not $(repr(weather))"))
     ensure_run_results_tables!()
     slices = _results_exec("SELECT DISTINCT market_date, lead_days, input_mode FROM results_db.simulations.forecast_prices " *
                            "WHERE prediction_made_utc = \$1 AND is_retro = false ORDER BY 1, 2, 3", Any[issue])
@@ -179,13 +181,15 @@ function record_history_slices!(identity::AbstractString, issue::DateTime)
     results_transaction() do
         for r in eachrow(slices)
             id = log_transfer_op!("history_slice", Dict("identity" => String(identity), "market_date" => string(r.market_date),
-                "lead_days" => Int(r.lead_days), "input_mode" => String(r.input_mode), "issue" => string(issue)))
+                "lead_days" => Int(r.lead_days), "input_mode" => String(r.input_mode), "issue" => string(issue),
+                "weather" => String(weather)))
             _results_exec("""INSERT INTO results_db.simulations.transfer_history_rows
                 SELECT \$1, \$2, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc, lead_days,
-                       code_version, input_mode, resolution_code
+                       code_version, input_mode, resolution_code, \$7
                 FROM results_db.simulations.forecast_prices
                 WHERE prediction_made_utc = \$3 AND is_retro = false AND market_date = \$4 AND lead_days = \$5
-                  AND input_mode = \$6""", Any[id, String(identity), issue, r.market_date, Int(r.lead_days), String(r.input_mode)])
+                  AND input_mode = \$6""", Any[id, String(identity), issue, r.market_date, Int(r.lead_days), String(r.input_mode),
+                                               String(weather)])
             push!(ids, id)
         end
     end

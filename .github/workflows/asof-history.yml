@@ -6,9 +6,11 @@ name: As-of physics history
 # commit's physics identity (bin/physics_identity.sh). The live record (forecast_prices) is never touched.
 #
 #   nightly   after the shadow: today's delivery day (the slice published yesterday), on main's physics.
-#   dispatch  a rebuild after a physics change: the days FROM..TO (default: the last 90) on main's physics. Days
-#             whose writer kept no weather tape (before 7 Dec 2026, or an expired artifact with no kept copy) are
-#             listed and skipped.
+#   dispatch  a rebuild after a physics change: the days FROM..TO (default: the last 90) on main's physics.
+# Weather, by the day (bin/asof_replay.jl FIRST_TAPE_DAY, 7 Dec 2026): from that day on, the writer's tape (a day
+# whose tape expired with no kept copy is listed and skipped); before it, where no tape exists, the lag-1 vintage
+# from ONE fixed file (LAG1_ARCHIVE below, sha256 pinned; the owner copies it once to the runner server), and the
+# history rows say weather = 'lag1'. The re-runs never call open-meteo.
 # Tapes: every planned day's tape is re-uploaded as `tape-<day>` for 90 days (`rescue`), and the plan reads that
 # copy once the writer's own artifact has expired. Dispatched over the last 7 days at merge, it keeps every tape
 # uploaded before daily-forecast.yml kept them 90 days.
@@ -42,6 +44,13 @@ defaults:
   run:
     shell: bash
 
+# The lag-1 weather of every day before the first tape (docs/asof-history.md, "The lag-1 archive"): lag-1 values of
+# 8 Sep-6 Dec 2026, every cell x variable the re-run reads. The self-hosted open-meteo no longer serves the days
+# before 6 Nov 2026; this file is the only source. The name carries its range: a lag-1 day needs D-4..D in it.
+env:
+  LAG1_ARCHIVE: /opt/euphemia/data/asof-history/lag1-weather-20260908-20261206.duckdb
+  LAG1_ARCHIVE_SHA256: 27cc27ba55f32742712ee63a4f986776dc8a9c1f2507318b989a2852526c3e1f
+
 concurrency:
   group: asof-history
   cancel-in-progress: false
@@ -74,6 +83,11 @@ jobs:
           TO="${TO:-$(date -u +%Y-%m-%d)}"
           if [ "${{ github.event_name }}" = workflow_dispatch ]; then FROM="${FROM:-$(date -u -d "$TO - 89 days" +%Y-%m-%d)}"; else FROM="$TO"; fi
           echo "### As-of history: physics identity \`$identity\` ($sha), delivery days $FROM..$TO" >> "$GITHUB_STEP_SUMMARY"
+          # the first delivery day with a writer's tape: one constant, in bin/asof_replay.jl
+          first_tape=$(sed -n 's/^const FIRST_TAPE_DAY = Date("\([0-9-]*\)").*/\1/p' bin/asof_replay.jl)
+          test -n "$first_tape" || { echo "::error::no FIRST_TAPE_DAY in bin/asof_replay.jl"; exit 1; }
+          # the first day the lag-1 archive can serve: its first day (in its name) + 4 (a re-run reads D-4..D)
+          lag1_first=$(date -u -d "$(sed -n 's/.*lag1-weather-\([0-9]\{8\}\)-[0-9]\{8\}\.duckdb$/\1/p' <<<"$LAG1_ARCHIVE") + 4 days" +%Y-%m-%d)
           days="[]"; d="$FROM"
           while [ "$(date -u -d "$d" +%s)" -le "$(date -u -d "$TO" +%s)" ]; do
             mkdir -p "tapes/$d"
@@ -90,12 +104,15 @@ jobs:
                 tape="tapes/$d/product-weather-tape.duckdb"; src="the copy kept by run $rid"
               fi
             fi
+            add() { days=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + [{"day": sys.argv[2], "issue": sys.argv[3], "weather": sys.argv[4]}]))' "$days" "$d" "$issue" "$1"); }
             if [ -n "$issue" ] && [ -n "$tape" ]; then
-              days=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + [{"day": sys.argv[2], "issue": sys.argv[3]}]))' "$days" "$d" "$issue")
-              echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
+              add tape; echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$issue" ] && [[ "$d" < "$first_tape" ]] && ! [[ "$d" < "$lag1_first" ]]; then
+              rm -rf "tapes/$d"
+              add lag1; echo "- $d: issue $issue, lag-1 weather vintage (before the first tape, $first_tape)" >> "$GITHUB_STEP_SUMMARY"
             else
               rm -rf "tapes/$d"
-              why=$([ -z "$issue" ] && echo "no published product slice" || echo "its writer kept no weather tape (or it expired)")
+              why=$([ -z "$issue" ] && echo "no published product slice" || { [[ "$d" < "$lag1_first" ]] && echo "before the lag-1 archive ($lag1_first)" || echo "its writer's tape has expired and no copy was kept"; })
               echo "- $d: skipped, $why" >> "$GITHUB_STEP_SUMMARY"
             fi
             d=$(date -u -d "$d + 1 day" +%Y-%m-%d)
@@ -124,10 +141,12 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.days) }}
     steps:
       - uses: actions/download-artifact@v4
+        if: ${{ matrix.weather == 'tape' }}
         with:
           name: history-tapes
           path: tapes
       - uses: actions/upload-artifact@v4
+        if: ${{ matrix.weather == 'tape' }}
         with:
           name: tape-${{ matrix.day }}
           path: tapes/${{ matrix.day }}/product-weather-tape.duckdb
@@ -150,7 +169,7 @@ jobs:
       JULIA_NUM_THREADS: 4
       EXTRACT: /data/extracts/euphemia-live.duckdb
       IDENTITY: ${{ needs.plan.outputs.identity }}
-      # the weather comes from the writer's tape only: open-meteo is unreachable to the re-run
+      # the weather comes from the writer's tape or the lag-1 archive only: open-meteo is unreachable to the re-run
       EUPHEMIA_OPENMETEO_URL: "http://127.0.0.1:9/v1/forecast"
       EUPHEMIA_OPENMETEO_ARCHIVE_URL: "http://127.0.0.1:9/v1/archive"
       EUPHEMIA_OPENMETEO_PREVRUNS_URL: "http://127.0.0.1:9/v1/forecast"
@@ -167,7 +186,8 @@ jobs:
           test "$(bash bin/physics_identity.sh)" = "$IDENTITY" || { echo "::error::checkout is not the planned identity"; exit 1; }
           test -s "$EXTRACT" || { echo "::error::no extract at $EXTRACT"; exit 1; }
 
-      - name: The writers' weather tapes
+      - name: The writer's weather tape
+        if: ${{ matrix.weather == 'tape' }}
         uses: actions/download-artifact@v4
         with:
           name: history-tapes
@@ -181,11 +201,22 @@ jobs:
       - name: Install Julia dependencies
         run: julia --project=. -e "using Pkg; isempty(Pkg.Registry.reachable_registries()) && Pkg.Registry.add(); Pkg.instantiate(); Pkg.precompile()"
 
-      # the product slot as forecast-shadow.yml re-runs it: the lead1 profile at the published issue
-      - name: Re-run ${{ matrix.day }} as of ${{ matrix.issue }}
+      # a day before the first tape: the lag-1 archive, copied from the runner server's read-only /opt/euphemia and
+      # checked against its pinned sha256 (no open-meteo call)
+      - name: The lag-1 weather archive
+        if: ${{ matrix.weather == 'lag1' }}
+        run: |
+          f="tapes/${{ matrix.day }}/lag1-weather.duckdb"
+          test -s "$LAG1_ARCHIVE" || { echo "::error::no lag-1 archive at $LAG1_ARCHIVE: the owner copies it once (docs/asof-history.md)"; exit 1; }
+          mkdir -p "tapes/${{ matrix.day }}" && cp "$LAG1_ARCHIVE" "$f"
+          echo "$LAG1_ARCHIVE_SHA256  $f" | sha256sum -c - || { echo "::error::$LAG1_ARCHIVE is not the pinned lag-1 archive"; exit 1; }
+
+      # the product slot as forecast-shadow.yml re-runs it: the lead1 profile at the published issue. The weather
+      # (tape or lag-1) is decided by the day in bin/asof_replay.jl, which refuses the other kind of file.
+      - name: Re-run ${{ matrix.day }} as of ${{ matrix.issue }} (${{ matrix.weather }})
         env:
           EUPHEMIA_DATA_STORE: duckdb
-          EUPHEMIA_WEATHER_DUCKDB: ${{ github.workspace }}/tapes/${{ matrix.day }}/product-weather-tape.duckdb
+          EUPHEMIA_WEATHER_DUCKDB: ${{ github.workspace }}/tapes/${{ matrix.day }}/${{ matrix.weather == 'tape' && 'product-weather-tape' || 'lag1-weather' }}.duckdb
         run: |
           eval "$(bash bin/forecast_profile_env.sh lead1 false)"
           export MIN_LEAD_DAYS MAX_LEAD_DAYS INPUT_MODE EUPHEMIA_FORECAST_PREGATE EUPHEMIA_REQUIRE_JAO

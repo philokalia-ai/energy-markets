@@ -60,9 +60,37 @@ the live row at cv46. Scores, the scoreboard and the public site never read it.
 **Weather.** Tapes are kept 90 days (they were kept 7). An artifact keeps the retention it was uploaded with, so
 the workflow's `rescue` job also re-uploads every planned day's tape as `tape-<day>` for 90 days. When the writer's
 own artifact has expired, the plan reads that copy. Dispatched over the last 7 days when this merges, it keeps the
-tapes uploaded before. Days with no tape at all (before 7 Dec 2026, or expired with no copy) are skipped and listed,
-never re-run on another weather vintage. The history therefore starts
-on 7 Dec 2026 and reaches the overlay's 60 days in early February 2027.
+tapes uploaded before.
+
+The day decides the weather (`FIRST_TAPE_DAY` in `bin/asof_replay.jl`, 7 Dec 2026, the first product with a tape).
+There is no option:
+
+| delivery day | weather | tag (`forecast_history.weather`) |
+|---|---|---|
+| from 7 Dec 2026 | the writer's tape; if it expired with no kept copy, the day is skipped | `tape` |
+| 12 Sep – 6 Dec 2026 (no tape exists) | the lag-1 vintage, the GFS run of the day before, from the lag-1 archive (below) | `lag1` |
+
+`asof_replay.jl` refuses the other kind of file: a tape says `source = weather tape` in its metadata, an export
+does not.
+
+- **Accuracy.** Over 26 Nov–3 Dec, the live run's lag-0 weather against the replay's lag-1 (with the residual)
+  was worth −12.3 MAE [−27.2, +0.9] (livegap-1206). Lag-1 days are as-of and on one physics, but their weather is a
+  day older than the live run's.
+- **Ageing out.** The two kinds never cover the same day. The last lag-1 day (6 Dec) leaves the 60-day window on
+  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027.
+
+**The lag-1 archive.** One fixed file holds the lag-1 values the re-run reads (every cell × variable of
+`bin/export_weather_vintages.jl`) for 8 Sep–6 Dec 2026:
+- 8 Sep–6 Nov as the self-hosted open-meteo served them on 18 Nov;
+- 7 Nov–6 Dec exported from it on 7 Dec.
+
+The instance no longer serves the days before 6 Nov 2026 (it answers null), so this file is their only source. The
+workflow names it (`LAG1_ARCHIVE`) and pins its sha256 (`LAG1_ARCHIVE_SHA256`).
+- **Each lag-1 build job** copies it from the runner server's read-only `/opt/euphemia` and checks the sum. A
+  missing or different file fails that day; nothing calls open-meteo.
+- **The first day it serves** is its first day + 4 (a re-run reads D-4..D), 12 Sep 2026. The plan skips earlier days.
+- **The owner copies it once** to `/opt/euphemia/data/asof-history/` on the runner server. It can be deleted after
+  D = 4 Mar 2027, when no lag-1 day is read any more.
 
 **JAO.** Core JAO rows carry no publisher stamp and count as published at any issue. Since 4 Dec, Core has been
 published before the product slot (08:15–08:55 against an issue around 09:05), so this is right on recent days but
@@ -71,8 +99,8 @@ store. Once it reaches the extract, the as-of rule uses it (a follow-up PR).
 
 ## Not in this change
 
-- **The overlay's reader.** `bin/emit_tsfm_overlay.py` still reads `forecast_prices`. It should read
-  `forecast_history` for its own checkout's identity and refuse when that history is short. There must be no
-  fallback to the live rows, which would mix again.
-- **Days before 7 Dec 2026.** Building them would need a second weather path (lag-1 vintages), so they are left
-  out. The owner decides between waiting for 60 tape days and a one-off lag-1 backfill tagged as such.
+- **The overlay's reader.** `bin/emit_tsfm_overlay.py` still reads `forecast_prices`. #501 makes it read
+  `forecast_history` for its own checkout's identity, with no fallback to the live rows. It merges after the first
+  rebuild with this change has been dispatched and approved, so that its windows are full from its first day: at
+  D = 8 Dec 2026 the 60 days lack only 22 Oct and the 87 days of `-phys` lack 2, 3 and 22 Oct, the days with
+  no published product.
