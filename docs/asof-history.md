@@ -26,9 +26,10 @@ as-of.
 **A day with no published product** is re-run at the slot's nominal issue, D-1 09:05 UTC (`NOMINAL_ISSUE_UTC` in the
 workflow; the lead1 slot has issued about 09:05 since 4 Dec 2026, and earlier products were issued 08:18–10:06).
 Everything else is the same rule: the same as-of mask, the same weather. Only days before the first tape can be
-built this way, because from then on no writer means no tape, and the day is skipped. An unreadable forecast API is
-not "no product": `bin/forecast_health.py` raises when no zone answers, and the plan skips and flags the day. The
-rows are not tagged apart; their `prediction_made_utc` is D-1 09:05:00.
+built this way, because from then on no writer means no tape, and the day is skipped. A failed lookup is not "no
+product": `bin/forecast_health.py` exits 2 and names what it could not read (the forecast API, or GitHub), and the
+plan skips the day with that reason and flags it. The rows are not tagged apart; their `prediction_made_utc` is D-1
+09:05:00.
 
 **One identity.** `bin/physics_identity.sh` names a commit's physics: a hash of `src/`, `bin/*.jl`,
 `bin/forecast_profile_env.sh`, `Project.toml`, `Manifest*.toml` and `data/`. A docs, web, workflow or Python change
@@ -63,6 +64,14 @@ the live row at cv46. Scores, the scoreboard and the public site never read it.
 - **Protected windows.** A build day starts only outside 06:00–08:30 and 10:30–12:15 UTC with 40 minutes to
   spare. A day refused by the guard fails alone; dispatch it again.
 - **Duration.** One day takes 5–6 min at a 3.5 GB peak. 90 days on 4 pods take about 2.5 h plus setup.
+- **The plan's cost.**
+  - **The API:** its ~40 zone files are fetched once per plan (`--api-cache`), about 30 s.
+  - **Before the first tape:** a day needs only its published issue, so it makes no GitHub call (`--issue-only`),
+    under 1 s. A day before the lag-1 archive is skipped without any lookup.
+  - **A tape day:** 5–9 s on the box. It reads the day's runs' logs up to the writer, then the tape.
+  - **Bounds:** every `gh` call is bounded (120 s), and each day logs its outcome and time.
+  - **Measured:** 90 days (9 Sep–7 Dec) planned in 82 s. Once all 90 are tape days (March 2027), it should take
+    about 90 × 12 s ≈ 18 min (counting an expired writer artifact's rescue copy), within the plan's 45 min.
 
 **Weather.** Tapes are kept 90 days (they were kept 7). An artifact keeps the retention it was uploaded with, so
 the workflow's `rescue` job also re-uploads every planned day's tape as `tape-<day>` for 90 days. When the writer's

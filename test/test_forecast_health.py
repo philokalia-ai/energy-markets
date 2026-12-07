@@ -191,12 +191,87 @@ class ForecastHealth(unittest.TestCase):
         self.assertEqual(fh.shadow_inputs(self.state({z: other for z in ZONES}, {200: log()}), "product", DAY,
                                           str(out))["issue"], "")
         # no zone answered: not "nothing published" but an error
-        with self.assertRaisesRegex(RuntimeError, "answered for none of its 2 zones"):
+        with self.assertRaisesRegex(fh.ForecastAPIError, "answered for none of its 2 zones"):
             fh.shadow_inputs(self.state({}, {200: log()}), "product", DAY, str(out))
 
     def test_gate_time_is_brussels_noon(self):
         self.assertEqual(fh.gate_utc(DAY), dt.datetime(2026, 12, 5, 11, tzinfo=dt.timezone.utc))
         self.assertEqual(fh.gate_utc(dt.date(2026, 7, 1)), dt.datetime(2026, 6, 30, 10, tzinfo=dt.timezone.utc))
+
+
+class LiveSource(unittest.TestCase):
+    """The live source's failure modes (no network: `gh` and urllib are stubbed)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.src = fh.Live("https://api.invalid/api", "o/r")
+
+    def test_gh_is_bounded_and_named(self):
+        import subprocess
+        from unittest import mock
+        with mock.patch.object(fh.subprocess, "run", side_effect=subprocess.TimeoutExpired(["gh"], 120)) as run:
+            with self.assertRaisesRegex(fh.GitHubError, "timed out after 120 s"):
+                self.src._gh("run", "view", "1", "--log")
+        self.assertEqual(run.call_args.kwargs["timeout"], fh.GH_TIMEOUT_S)
+        gone = subprocess.CalledProcessError(1, ["gh"], stderr="failed to get run log: HTTP 410: Server Error (x)\n")
+        with mock.patch.object(fh.subprocess, "run", side_effect=gone):
+            self.assertIsNone(self.src._log("1"))           # a deleted log: that run is passed over
+        down = subprocess.CalledProcessError(1, ["gh"], stderr="HTTP 502: Bad Gateway\n")
+        with mock.patch.object(fh.subprocess, "run", side_effect=down):
+            with self.assertRaisesRegex(fh.GitHubError, "HTTP 502"):
+                self.src._log("1")                          # any other failure is GitHub's, and says so
+
+    def test_api_answers_are_cached(self):
+        import io
+        from unittest import mock
+        src = fh.Live("https://api.invalid/api", "o/r", cache_dir=self.tmp.name)
+        with mock.patch.object(fh.urllib.request, "urlopen", return_value=io.BytesIO(b'{"zones": ["AA"]}')) as u:
+            self.assertEqual(src.zones(), ["AA"])
+            self.assertEqual(src.zones(), ["AA"])
+            self.assertEqual(fh.Live("https://api.invalid/api", "o/r", cache_dir=self.tmp.name).zones(), ["AA"])
+        self.assertEqual(u.call_count, 1)
+        with mock.patch.object(fh.urllib.request, "urlopen", side_effect=OSError("timed out")):
+            with self.assertRaisesRegex(fh.ForecastAPIError, "manifest: timed out"):
+                self.src.zones()
+
+    def test_writer_search_passes_over_deleted_logs_and_stops_at_later_runs(self):
+        made = fh.P("2026-12-05T08:57:40Z")
+
+        def never():
+            raise AssertionError("a run created after the write was read")
+        runs = [{"id": "1", "url": "run 1", "created": fh.P("2026-12-05T08:00:00Z"), "log": lambda: None},
+                {"id": "2", "url": "run 2", "created": fh.P("2026-12-05T08:50:00Z"), "log": lambda: log()},
+                {"id": "3", "url": "run 3", "created": fh.P("2026-12-05T10:00:00Z"), "log": never}]
+        w = fh.find_writer(runs, DAY, "weather", made)
+        self.assertEqual(w[1]["url"], "run 2")
+
+    def test_issue_only_reads_no_run(self):
+        class Src:
+            def zones(self):
+                return ZONES
+
+            def zone(self, z):
+                return {"days": [entry()]}
+
+            def runs(self, *a):
+                raise AssertionError("--issue-only read the runs")
+        got = fh.shadow_inputs(Src(), "product", DAY, self.tmp.name, issue_only=True)
+        self.assertEqual(got, {"issue": "2026-12-05T08:57:40", "writer": "", "tape": ""})
+
+    def test_tape_failure_says_what_could_not_be_read(self):
+        import contextlib, io, os
+        from unittest import mock
+        for err, said in ((fh.GitHubError("`gh run view 9 --log`: HTTP 502"), "GitHub could not be read"),
+                          (fh.ForecastAPIError("manifest: timed out"), "the forecast API could not be read")):
+            out = io.StringIO()
+            with mock.patch.object(fh, "shadow_inputs", side_effect=err), \
+                 mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "o/r"}), \
+                 mock.patch.object(sys, "argv", ["fh", "--slot", "product", "--day", "2026-12-06", "--tape", "t"]), \
+                 contextlib.redirect_stderr(out), self.assertRaises(SystemExit) as ex:
+                fh.main()
+            self.assertEqual(ex.exception.code, 2)
+            self.assertIn(said, out.getvalue())
 
 
 if __name__ == "__main__":
