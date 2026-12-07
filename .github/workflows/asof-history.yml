@@ -64,7 +64,7 @@ jobs:
   plan:
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'cancelled' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read
@@ -92,38 +92,52 @@ jobs:
           test -n "$first_tape" || { echo "::error::no FIRST_TAPE_DAY in bin/asof_replay.jl"; exit 1; }
           # the first day the lag-1 archive can serve: its first day (in its name) + 4 (a re-run reads D-4..D)
           lag1_first=$(date -u -d "$(sed -n 's/.*lag1-weather-\([0-9]\{8\}\)-[0-9]\{8\}\.duckdb$/\1/p' <<<"$LAG1_ARCHIVE") + 4 days" +%Y-%m-%d)
+          # the API's answers are fetched once for all days (about 25 s for its ~40 zones), not once per day
+          api_cache="$RUNNER_TEMP/forecast-api"
+          # each day's outcome, in the summary and (timed) in the log: a slow day shows where the time goes
+          say() { echo "- $d: $1" >> "$GITHUB_STEP_SUMMARY"; echo "$d: $1 ($((SECONDS - t0)) s)"; }
           days="[]"; d="$FROM"
           while [ "$(date -u -d "$d" +%s)" -le "$(date -u -d "$TO" +%s)" ]; do
+            t0=$SECONDS
+            if [[ "$d" < "$lag1_first" ]] && [[ "$d" < "$first_tape" ]]; then
+              say "skipped, before the lag-1 archive ($lag1_first)"
+              d=$(date -u -d "$d + 1 day" +%Y-%m-%d); continue
+            fi
             mkdir -p "tapes/$d"
-            # an unreadable API is not "no product": that day is skipped and flagged, never re-run at the nominal issue
-            if ! kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d") || ! grep -q '^PRODUCT_ISSUE=' <<<"$kv"; then
-              rm -rf "tapes/$d"; echo "::error::$d: the forecast API could not be read; dispatch the day again"
-              echo "- $d: skipped, the forecast API could not be read (dispatch it again)" >> "$GITHUB_STEP_SUMMARY"
+            # before the first tape a day needs only its published issue (no writer's log, no tape: no GitHub call)
+            only=(); [[ "$d" < "$first_tape" ]] && only=(--issue-only)
+            # a failed lookup is not "no product": that day is skipped and flagged with what could not be read (the
+            # forecast API or GitHub), never re-run at the nominal issue
+            if ! kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d" "${only[@]}" \
+                        --api-cache "$api_cache" 2>"$RUNNER_TEMP/fh.err") || ! grep -q '^PRODUCT_ISSUE=' <<<"$kv"; then
+              why=$(tail -n 1 "$RUNNER_TEMP/fh.err"); why="${why:-forecast_health.py printed no issue}"
+              rm -rf "tapes/$d"; echo "::error::$d: skipped, $why (dispatch the day again)"
+              say "skipped, $why (dispatch it again)"
               d=$(date -u -d "$d + 1 day" +%Y-%m-%d); continue
             fi
             issue=$(sed -n 's/^PRODUCT_ISSUE=//p' <<<"$kv"); tape=$(sed -n 's/^PRODUCT_TAPE=//p' <<<"$kv")
             src="its writer's run"; at="published"
             [ -n "$issue" ] || { issue="$(date -u -d "$d - 1 day" +%Y-%m-%d)T$NOMINAL_ISSUE_UTC"; at="nominal, no published product"; }
-            if [ "$at" = published ] && [ -z "$tape" ]; then
+            if [ "$at" = published ] && [ -z "$tape" ] && ! [[ "$d" < "$first_tape" ]]; then
               # the writer's artifact has expired (7 days before this workflow): the copy an earlier run of this
               # workflow kept (the `rescue` job below, 90 days), if any
-              rid=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tape-$d&per_page=100" \
+              rid=$(timeout 120 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tape-$d&per_page=100" \
                       -q '[.artifacts[] | select(.expired | not)] | sort_by(.created_at) | last | .workflow_run.id // empty') || rid=""
-              if [ -n "$rid" ] && gh run download "$rid" -R "$GITHUB_REPOSITORY" -n "tape-$d" -D "tapes/$d" \
+              if [ -n "$rid" ] && timeout 120 gh run download "$rid" -R "$GITHUB_REPOSITORY" -n "tape-$d" -D "tapes/$d" \
                    && [ -s "tapes/$d/product-weather-tape.duckdb" ]; then
                 tape="tapes/$d/product-weather-tape.duckdb"; src="the copy kept by run $rid"
               fi
             fi
             add() { days=$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1]) + [{"day": sys.argv[2], "issue": sys.argv[3], "weather": sys.argv[4]}]))' "$days" "$d" "$issue" "$1"); }
             if [ -n "$issue" ] && [ -n "$tape" ]; then
-              add tape; echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
+              add tape; say "issue $issue, tape from $src"
             elif [ -n "$issue" ] && [[ "$d" < "$first_tape" ]] && ! [[ "$d" < "$lag1_first" ]]; then
               rm -rf "tapes/$d"
-              add lag1; echo "- $d: issue $issue ($at), lag-1 weather vintage (before the first tape, $first_tape)" >> "$GITHUB_STEP_SUMMARY"
+              add lag1; say "issue $issue ($at), lag-1 weather vintage (before the first tape, $first_tape)"
             else
               rm -rf "tapes/$d"
               why=$([[ "$d" < "$lag1_first" ]] && echo "before the lag-1 archive ($lag1_first)" || { [ "$at" = published ] && echo "its writer's tape has expired and no copy was kept" || echo "no published product, so no tape"; })
-              echo "- $d: skipped, $why" >> "$GITHUB_STEP_SUMMARY"
+              say "skipped, $why"
             fi
             d=$(date -u -d "$d + 1 day" +%Y-%m-%d)
           done

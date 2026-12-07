@@ -15,8 +15,11 @@ usage:
       live: API from $FORECAST_API (default https://api.philokalia.ai/api), runs via `gh` ($GITHUB_REPOSITORY)
   forecast_health.py --slot S --day D --api-dir DIR --runs-dir DIR [--out problems.json]
       recorded state: DIR/<ZONE>.json + _manifest.json; DIR/<run id>.log[.gz]|.txt, DIR/<run id>.presence.json
-  forecast_health.py --slot S --day D --tape DIR [--api-dir DIR --runs-dir DIR]
-      the shadow's inputs: PRODUCT_ISSUE=, PRODUCT_WRITER=, PRODUCT_TAPE= (the writer run's weather tape, or empty)
+  forecast_health.py --slot S --day D --tape DIR [--issue-only] [--api-cache DIR] [--api-dir DIR --runs-dir DIR]
+      the shadow's inputs: PRODUCT_ISSUE=, PRODUCT_WRITER=, PRODUCT_TAPE= (the writer run's weather tape, or empty).
+      --issue-only: the published issue alone, no GitHub call (writer and tape empty). --api-cache: keep the API's
+      answers in DIR and read them from there, so a caller asking for many days (asof-history.yml) fetches each once.
+      A failure exits 2 with one line on stderr that names what could not be read: the forecast API or GitHub.
   forecast_health.py --slot S --day D --shadow prices.csv [--api-dir DIR] [--out problems.json]
       the shadow's rule only: the published lead-1 physics against the as-of re-run (bin/asof_replay.jl --prices-csv)
 
@@ -24,7 +27,7 @@ Prints one line per problem; writes a JSON list of problems {code, slot, day, te
 not a rule fires (the workflow alarms on the list); exit non-zero only when the gate itself cannot run.
 """
 import argparse, collections, datetime as dt, glob, gzip, json, os, re, subprocess, sys, tempfile
-import urllib.request
+import urllib.error, urllib.request
 from zoneinfo import ZoneInfo
 
 UTC = dt.timezone.utc
@@ -111,16 +114,41 @@ def _copy(a, b):
     return b
 
 
+class GitHubError(RuntimeError):
+    """A `gh` call failed or timed out: GitHub could not be read (never "the forecast API could not be read")."""
+
+
+class ForecastAPIError(RuntimeError):
+    """The public forecast API could not be read."""
+
+
+# one `gh` call may take this long (a run's log or its weather tape takes seconds; a stuck call must not hold the
+# caller until its job's timeout)
+GH_TIMEOUT_S = 120
+
+
 class Live:
     """The live state: the public API and the day's daily-forecast.yml runs through `gh`."""
-    def __init__(self, api, repo):
-        self.api, self.repo, self._cache = api.rstrip("/"), repo, {}
+    def __init__(self, api, repo, cache_dir=None):
+        self.api, self.repo, self.cache_dir = api.rstrip("/"), repo, cache_dir
 
     def _get(self, path):
+        f = os.path.join(self.cache_dir, path.replace("/", "_") + ".json") if self.cache_dir else None
+        if f and os.path.exists(f):
+            return _json_or_none(f)
         # the API's edge answers 403 to urllib's default User-Agent
         req = urllib.request.Request(f"{self.api}/v1/{path}", headers={"User-Agent": "euphemia-forecast-health"})
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return json.load(r)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                d = json.load(r)
+        except (OSError, json.JSONDecodeError) as e:   # urllib's errors and timeouts are OSErrors
+            raise ForecastAPIError(f"{self.api}/v1/{path}: {e}") from None
+        if f:
+            os.makedirs(self.cache_dir, exist_ok=True)
+            with open(f + ".part", "w") as io:
+                json.dump(d, io)
+            os.replace(f + ".part", f)
+        return d
 
     def zones(self):
         return self._get("manifest")["zones"]
@@ -133,7 +161,23 @@ class Live:
             return None
 
     def _gh(self, *a):
-        return subprocess.run(["gh", *a, "-R", self.repo], check=True, capture_output=True, text=True).stdout
+        cmd = ["gh", *a, "-R", self.repo]
+        try:
+            return subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=GH_TIMEOUT_S).stdout
+        except subprocess.TimeoutExpired:
+            raise GitHubError(f"`{' '.join(cmd)}` timed out after {GH_TIMEOUT_S} s") from None
+        except subprocess.CalledProcessError as e:
+            last = (e.stderr or "").strip().splitlines()[-1:] or [f"exit {e.returncode}"]
+            raise GitHubError(f"`{' '.join(cmd)}`: {last[0]}") from None
+
+    def _log(self, i):
+        """The run's log, or None once GitHub has deleted it (HTTP 410: past the repository's log retention)."""
+        try:
+            return self._gh("run", "view", i, "--log")
+        except GitHubError as e:
+            if "HTTP 410" in str(e):
+                return None
+            raise
 
     def runs(self, day, slot):
         issue = (day - dt.timedelta(days=1)).isoformat()
@@ -144,7 +188,7 @@ class Live:
             if r["status"] != "completed":
                 continue
             i = str(r["databaseId"])
-            out.append({"id": i, "url": r["url"], "log": lambda i=i: self._gh("run", "view", i, "--log"),
+            out.append({"id": i, "url": r["url"], "created": P(r["createdAt"]), "log": lambda i=i: self._log(i),
                         "presence": lambda i=i: self._presence(i)})
         return out
 
@@ -153,7 +197,9 @@ class Live:
         with tempfile.TemporaryDirectory() as d:
             try:
                 self._gh("run", "download", i, "-n", "weather-tape", "-D", d)
-            except subprocess.CalledProcessError:
+            except GitHubError as e:
+                if "timed out" in str(e):
+                    raise
                 return None
             f = os.path.join(d, "weather-tape.duckdb")
             return _copy(f, path) if os.path.exists(f) else None
@@ -162,7 +208,9 @@ class Live:
         with tempfile.TemporaryDirectory() as d:
             try:
                 self._gh("run", "download", i, "-n", "presence", "-D", d)
-            except subprocess.CalledProcessError:
+            except GitHubError as e:
+                if "timed out" in str(e):
+                    raise
                 return None
             return _json_or_none(os.path.join(d, "presence.json"))
 
@@ -180,12 +228,19 @@ def log_lines(text):
 
 def find_writer(runs, day, mode, made):
     """The run whose log wrote the published lead-1 slice: the first `DAY D — wrote … lead_days=1 … mode=<mode>`
-    line at or after the slice's issue time (no-clobber: a later identical write would be a replacement)."""
+    line at or after the slice's issue time (no-clobber: a later identical write would be a replacement). Runs are
+    in creation order; one created after the best write found cannot have written earlier, so its log is not read.
+    A run whose log GitHub has deleted (None) is passed over."""
     pat = re.compile(rf"DAY {day.isoformat()} — wrote (\d+) forecast rows across (\d+) zone.*lead_days=1, cv=(\d+), "
                      rf"mode=([\w+]+)\)")
     best = None
     for r in runs:
-        lines = list(log_lines(r["log"]()))
+        if best is not None and r.get("created") is not None and r["created"] > best[0]:
+            break
+        text = r["log"]()
+        if text is None:
+            continue
+        lines = list(log_lines(text))
         for k, (ts, msg) in enumerate(lines):
             m = pat.search(msg)
             if m and m.group(4) == mode and (made is None or ts >= made - dt.timedelta(seconds=5)):
@@ -239,19 +294,21 @@ def published(src, slot, day):
     return zones, entry
 
 
-def shadow_inputs(src, slot, day, tape_dir):
+def shadow_inputs(src, slot, day, tape_dir, issue_only=False):
     """What the shadow re-runs: the published slice's issue time, the run that wrote it, and that run's weather tape
     (the open-meteo answers it used: every daily_forecast.jl run keeps them, daily-forecast.yml uploads them) saved
-    under `tape_dir`."""
+    under `tape_dir`. `issue_only`: the issue time alone (a day re-run on another weather source needs no writer)."""
     zones, entry = published(src, slot, day)
     made = [P(e["prediction_made_utc"]) for e in entry.values() if e.get("prediction_made_utc")]
     if not made:
         # nothing published, or nothing answered: an API that answered for no zone is an error, never "not
         # published" (asof-history.yml re-runs a day with no published product at the slot's nominal issue)
         if not any(src.zone(z) is not None for z in zones):
-            raise RuntimeError(f"the forecast API answered for none of its {len(zones)} zones: "
+            raise ForecastAPIError(f"it answered for none of its {len(zones)} zones: "
                                f"cannot tell whether {slot} {day} was published")
         return {"issue": "", "writer": "", "tape": ""}
+    if issue_only:
+        return {"issue": max(made).strftime("%Y-%m-%dT%H:%M:%S"), "writer": "", "tape": ""}
     mode = collections.Counter(e["input_mode"] for e in entry.values()).most_common(1)[0][0]
     w = find_writer(src.runs(day, slot), day, mode, max(made))
     run = w[1] if w else None
@@ -406,16 +463,30 @@ def main():
     a.add_argument("--shadow", help="CSV of the as-of re-run's prices (zone, date_time_utc, price_eur_mwh)")
     a.add_argument("--tape", metavar="DIR", help="print the shadow's inputs as KEY=value lines (the published issue, "
                    "the writer run, its weather tape saved under DIR)")
+    a.add_argument("--issue-only", action="store_true", help="with --tape: the published issue alone, no GitHub call")
+    a.add_argument("--api-cache", metavar="DIR", help="keep the API's answers in DIR and read them from there")
     a.add_argument("--out")
     o = a.parse_args()
     day = dt.date.fromisoformat(o.day) if o.day else (dt.datetime.now(UTC).date() + dt.timedelta(days=1))
     if o.api_dir:
         src = Recorded(o.api_dir, o.runs_dir or o.api_dir)
     else:
-        src = Live(os.environ.get("FORECAST_API", "https://api.philokalia.ai/api"), os.environ["GITHUB_REPOSITORY"])
+        src = Live(os.environ.get("FORECAST_API", "https://api.philokalia.ai/api"), os.environ["GITHUB_REPOSITORY"],
+                   o.api_cache)
     if o.tape:
         k = o.slot.upper()
-        for key, v in shadow_inputs(src, o.slot, day, o.tape).items():
+        try:
+            got = shadow_inputs(src, o.slot, day, o.tape, o.issue_only)
+        except GitHubError as e:
+            fail = f"GitHub could not be read for {o.slot} {day}: {e}"
+        except ForecastAPIError as e:
+            fail = f"the forecast API could not be read for {o.slot} {day}: {e}"
+        else:
+            fail = None
+        if fail:
+            print(fail, file=sys.stderr)
+            sys.exit(2)
+        for key, v in got.items():
             print(f"{k}_{key.upper()}={v}")
         return
     probs = shadow_check(src, o.slot, day, o.shadow) if o.shadow else check(src, o.slot, day)
