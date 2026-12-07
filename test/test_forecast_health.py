@@ -186,8 +186,13 @@ class ForecastHealth(unittest.TestCase):
         # a writer without a tape: no tape (the shadow then says the slot was not cross-checked)
         (Path(src.runs_dir) / "200.weather-tape.duckdb").unlink()
         self.assertEqual(fh.shadow_inputs(src, "product", DAY, str(out))["tape"], "")
-        # nothing published: nothing to re-run
-        self.assertEqual(fh.shadow_inputs(self.state({}, {200: log()}), "product", DAY, str(out))["issue"], "")
+        # nothing published (the zones answer, none lists the day): nothing to re-run
+        other = dict(entry(), date=(DAY - dt.timedelta(days=1)).isoformat())
+        self.assertEqual(fh.shadow_inputs(self.state({z: other for z in ZONES}, {200: log()}), "product", DAY,
+                                          str(out))["issue"], "")
+        # no zone answered: not "nothing published" but an error
+        with self.assertRaisesRegex(RuntimeError, "answered for none of its 2 zones"):
+            fh.shadow_inputs(self.state({}, {200: log()}), "product", DAY, str(out))
 
     def test_gate_time_is_brussels_noon(self):
         self.assertEqual(fh.gate_utc(DAY), dt.datetime(2026, 12, 5, 11, tzinfo=dt.timezone.utc))

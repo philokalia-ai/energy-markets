@@ -41,18 +41,20 @@ const ID = "0123456789ab"
     @test all(!ismissing, o.done_at) && all(==("asof replay: never transferred"), o.outcome)
     @test Euphemia.close_replay_ops!() == 0                                  # idempotent
 
-    @test_throws ArgumentError Euphemia.record_history_slices!("not-an-id", issue)
-    ids = Euphemia.record_history_slices!(ID, issue)
+    @test_throws ArgumentError Euphemia.record_history_slices!("not-an-id", issue, "tape")
+    @test_throws ArgumentError Euphemia.record_history_slices!(ID, issue, "lag0")
+    ids = Euphemia.record_history_slices!(ID, issue, "lag1")
     @test length(ids) == 2                                                   # one per (market_date, lead, mode)
     pend = ops("done_at IS NULL")
     @test pend.op_id == ids && all(==("history_slice"), pend.kind)
     p = JSON.parse(pend.params[1])
     @test p["identity"] == ID && p["market_date"] == "2026-11-25" && p["lead_days"] == 1 && p["input_mode"] == "weather"
+    @test p["weather"] == "lag1"
     rows = R("SELECT * FROM results_db.simulations.transfer_history_rows ORDER BY transfer_op_id, bidding_zone, date_time_utc")
-    @test nrow(rows) == 72 && all(==(ID), rows.identity)
+    @test nrow(rows) == 72 && all(==(ID), rows.identity) && all(==("lag1"), rows.weather)
     @test sort(unique(rows[rows.transfer_op_id .== ids[1], :bidding_zone])) == ["GR", "RO"]
     @test all(rows.prediction_made_utc .== issue) && all(rows.code_version .== CV)
-    @test isempty(Euphemia.record_history_slices!(ID, issue + Hour(1)))     # nothing written at another issue
+    @test isempty(Euphemia.record_history_slices!(ID, issue + Hour(1), "tape"))   # nothing written at another issue
 end
 
 @testset "transfer --dry-run renders only the history_slice ops, against forecast_history" begin
@@ -72,5 +74,24 @@ end
     @test occursin("DELETE FROM simulations.forecast_history WHERE identity = '$ID' AND market_date = DATE '2026-11-25' " *
                    "AND lead_days = 1 AND input_mode = 'weather';", out)
     @test !occursin("simulations.forecast_prices", out)                     # the live record is never touched
+    @test occursin("ADD COLUMN IF NOT EXISTS weather text NOT NULL DEFAULT 'tape'", out)
+    @test occursin("weather NOT IN ('tape', 'lag1')", out)
     @test !occursin("-- op 1 ", out) && !occursin("-- op 2 ", out)          # the closed replay ops are not replayed
+end
+
+@testset "the weather of an as-of re-run is decided by the day (asof_replay.jl asof_weather)" begin
+    include(joinpath(@__DIR__, "..", "bin", "asof_replay.jl"))   # its main block runs only as the program
+    mk(path, meta) = (db = DuckDB.DB(path); c = DBInterface.connect(db);
+                      DBInterface.execute(c, "CREATE TABLE weather_vintages_meta (key VARCHAR, value VARCHAR)");
+                      for (k, v) in meta; DBInterface.execute(c, "INSERT INTO weather_vintages_meta VALUES ('$k', '$v')"); end;
+                      DBInterface.close!(c); close(db); path)
+    tape = mk(joinpath(TMP, "tape.duckdb"), ["models" => "gfs_seamless", "source" => "weather tape"])
+    lag1 = mk(joinpath(TMP, "lag1.duckdb"), ["models" => "gfs_seamless"])
+    @test FIRST_TAPE_DAY == Date(2026, 12, 7)
+    @test asof_weather(DateTime(2026, 12, 6, 9, 5, 33), tape) == "tape"      # the 7 Dec product: its tape
+    @test asof_weather(DateTime(2026, 12, 5, 9, 4, 3), lag1) == "lag1"       # 6 Dec: before the first tape
+    @test_throws ErrorException asof_weather(DateTime(2026, 12, 6, 9, 5, 33), lag1)   # a tape day never reads lag 1
+    @test_throws ErrorException asof_weather(DateTime(2026, 12, 5, 9, 4, 3), tape)    # an early day never reads a tape
+    @test_throws ErrorException asof_weather(DateTime(2026, 12, 5, 9, 4, 3), "")      # nor HTTP
+    @test asof_weather(DateTime(2026, 12, 6, 9, 5, 33), "") == "tape"         # (no file: the run's own HTTP, as before)
 end
