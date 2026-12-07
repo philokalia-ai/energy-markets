@@ -84,7 +84,8 @@ does not.
   was worth −12.3 MAE [−27.2, +0.9] (livegap-1206). Lag-1 days are as-of and on one physics, but their weather is a
   day older than the live run's.
 - **Ageing out.** The two kinds never cover the same day. The last lag-1 day (6 Dec) leaves the 60-day window on
-  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027.
+  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027. The overlay prints how many lag-1 days its
+  window holds.
 
 **The lag-1 archive.** One fixed file holds the lag-1 values the re-run reads (every cell × variable of
 `bin/export_weather_vintages.jl`) for 8 Sep–6 Dec 2026:

@@ -136,7 +136,7 @@ WHERE lead_days = 1 AND input_mode LIKE 'weather%' AND NOT coalesce(is_retro, fa
 # identity, this checkout's (bin/physics_identity.sh): every past day re-run on the physics that wrote D, never
 # the live record, which mixes every commit and network protocol its writers ran. No fallback to live rows.
 HISTORY_SQL = """
-SELECT bidding_zone zone, date_time_utc t, price_eur_mwh sim, prediction_made_utc made, market_date
+SELECT bidding_zone zone, date_time_utc t, price_eur_mwh sim, prediction_made_utc made, market_date, weather
 FROM simulations.forecast_history
 WHERE identity = ? AND lead_days = 1 AND input_mode LIKE 'weather%'
   AND date_time_utc >= ? AND date_time_utc < ?"""
@@ -530,7 +530,7 @@ def sim_from_db(con, delivery, days=60, identity=None):
     except Exception as e:  # noqa: BLE001 - a store without the table: no history at all
         if "forecast_history" not in str(e):
             raise
-        hist = pd.DataFrame(columns=["zone", "t", "sim", "made", "market_date"])
+        hist = pd.DataFrame(columns=["zone", "t", "sim", "made", "market_date", "weather"])
     want = {(d - pd.Timedelta(days=i)).date() for i in range(1, days + 1)}
     have = {pd.Timestamp(x).date() for x in hist.market_date.unique()}
     missing = sorted(want - have)
@@ -539,8 +539,11 @@ def sim_from_db(con, delivery, days=60, identity=None):
                          f"{days} market days before {d.date()} (missing {missing[0]}..{missing[-1]}, "
                          f"{len(missing)} days; at most {HISTORY_GAP_DAYS} may be): refusing the post-sim overlay. "
                          "Rebuild it: dispatch .github/workflows/asof-history.yml (docs/asof-history.md)")
+    lag1 = hist[hist.weather == "lag1"].market_date.nunique()
+    print(f"physics history {identity}: {len(have & want)} of {days} market days before {d.date()}, "
+          f"{lag1} of them on the lag-1 weather vintage (days before the first tape)")
     live = con.execute(SIM_SQL, [start, end]).df()
-    df = pd.concat([hist.drop(columns="market_date"), live], ignore_index=True)
+    df = pd.concat([hist.drop(columns=["market_date", "weather"]), live], ignore_index=True)
     for c in ("t", "made"):
         df[c] = pd.to_datetime(df[c], utc=True).dt.tz_localize(None)
     return df

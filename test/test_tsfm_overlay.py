@@ -481,20 +481,25 @@ class ProductionPathTest(unittest.TestCase):
             # the as-of history (docs/asof-history.md): two days of this identity, one of another physics
             c.execute("""CREATE TABLE simulations.forecast_history AS SELECT * FROM (VALUES
                          ('aaaaaaaaaaaa', DATE '2026-11-14', TIMESTAMPTZ '2026-11-13 22:00+00', 'GR', 40.0,
-                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M'),
+                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M', 'tape'),
                          ('aaaaaaaaaaaa', DATE '2026-11-13', TIMESTAMPTZ '2026-11-12 22:00+00', 'GR', 41.0,
-                          TIMESTAMPTZ '2026-11-12 09:05+00', 1, 46, 'weather', 'PT60M'),
+                          TIMESTAMPTZ '2026-11-12 09:05+00', 1, 46, 'weather', 'PT60M', 'lag1'),
                          ('bbbbbbbbbbbb', DATE '2026-11-14', TIMESTAMPTZ '2026-11-13 22:00+00', 'GR', 99.0,
-                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M'))
+                          TIMESTAMPTZ '2026-11-13 09:05+00', 1, 46, 'weather', 'PT60M', 'tape'))
                          t(identity, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc,
-                           lead_days, code_version, input_mode, resolution_code)""")
+                           lead_days, code_version, input_mode, resolution_code, weather)""")
             c.close()
             con = duckdb.connect()
             con.execute(f"ATTACH '{f}' AS pg (READ_ONLY)"); con.execute("USE pg")
             p = ov.prices_duckdb(con, "2026-11-15", ctx_hours=48)
             self.assertEqual(len(p), 2)                      # two hours of 15-min prices
             self.assertAlmostEqual(p.sort_values("t").price.iloc[0], 101.5)
-            s = ov.sim_from_db(con, "2026-11-15", days=2, identity="aaaaaaaaaaaa").sort_values("t")
+            import contextlib, io
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                s = ov.sim_from_db(con, "2026-11-15", days=2, identity="aaaaaaaaaaaa").sort_values("t")
+            self.assertIn("2 of 2 market days before 2026-11-15, 1 of them on the lag-1 weather vintage", out.getvalue())
+            self.assertEqual(list(s.columns), ["zone", "t", "sim", "made"])   # a tape day and a lag-1 day read alike
             # D: the live row only (retro rows never read live); the days before D: this identity's history only
             # (not the past day's live row, not another identity's history)
             self.assertEqual(s.sim.tolist(), [41.0, 40.0, 55.0])
