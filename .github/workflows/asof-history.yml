@@ -49,7 +49,7 @@ defaults:
 # before 6 Nov 2026; this file is the only source. The name carries its range: a lag-1 day needs D-4..D in it.
 env:
   LAG1_ARCHIVE: /opt/euphemia/data/asof-history/lag1-weather-20260908-20261206.duckdb
-  LAG1_ARCHIVE_SHA256: LAG1_SHA_PENDING
+  LAG1_ARCHIVE_SHA256: 27cc27ba55f32742712ee63a4f986776dc8a9c1f2507318b989a2852526c3e1f
   # a day with no published product is re-run at the product slot's nominal issue, D-1 at this time (UTC; the lead1
   # slot starts 08:55 and has issued about 09:05 since 4 Dec 2026). Only days before the first tape can be built so
   # (from it on, no writer means no tape: skipped)
