@@ -50,6 +50,10 @@ defaults:
 env:
   LAG1_ARCHIVE: /opt/euphemia/data/asof-history/lag1-weather-20260908-20261206.duckdb
   LAG1_ARCHIVE_SHA256: 27cc27ba55f32742712ee63a4f986776dc8a9c1f2507318b989a2852526c3e1f
+  # a day with no published product is re-run at the product slot's nominal issue, D-1 at this time (UTC; the lead1
+  # slot starts 08:55 and has issued about 09:05 since 4 Dec 2026). Only days before the first tape can be built so
+  # (from it on, no writer means no tape: skipped)
+  NOMINAL_ISSUE_UTC: "09:05:00"
 
 concurrency:
   group: asof-history
@@ -91,10 +95,16 @@ jobs:
           days="[]"; d="$FROM"
           while [ "$(date -u -d "$d" +%s)" -le "$(date -u -d "$TO" +%s)" ]; do
             mkdir -p "tapes/$d"
-            kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d") || kv=""
+            # an unreadable API is not "no product": that day is skipped and flagged, never re-run at the nominal issue
+            if ! kv=$(python3 bin/forecast_health.py --slot product --day "$d" --tape "tapes/$d") || ! grep -q '^PRODUCT_ISSUE=' <<<"$kv"; then
+              rm -rf "tapes/$d"; echo "::error::$d: the forecast API could not be read; dispatch the day again"
+              echo "- $d: skipped, the forecast API could not be read (dispatch it again)" >> "$GITHUB_STEP_SUMMARY"
+              d=$(date -u -d "$d + 1 day" +%Y-%m-%d); continue
+            fi
             issue=$(sed -n 's/^PRODUCT_ISSUE=//p' <<<"$kv"); tape=$(sed -n 's/^PRODUCT_TAPE=//p' <<<"$kv")
-            src="its writer's run"
-            if [ -n "$issue" ] && [ -z "$tape" ]; then
+            src="its writer's run"; at="published"
+            [ -n "$issue" ] || { issue="$(date -u -d "$d - 1 day" +%Y-%m-%d)T$NOMINAL_ISSUE_UTC"; at="nominal, no published product"; }
+            if [ "$at" = published ] && [ -z "$tape" ]; then
               # the writer's artifact has expired (7 days before this workflow): the copy an earlier run of this
               # workflow kept (the `rescue` job below, 90 days), if any
               rid=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=tape-$d&per_page=100" \
@@ -109,10 +119,10 @@ jobs:
               add tape; echo "- $d: issue $issue, tape from $src" >> "$GITHUB_STEP_SUMMARY"
             elif [ -n "$issue" ] && [[ "$d" < "$first_tape" ]] && ! [[ "$d" < "$lag1_first" ]]; then
               rm -rf "tapes/$d"
-              add lag1; echo "- $d: issue $issue, lag-1 weather vintage (before the first tape, $first_tape)" >> "$GITHUB_STEP_SUMMARY"
+              add lag1; echo "- $d: issue $issue ($at), lag-1 weather vintage (before the first tape, $first_tape)" >> "$GITHUB_STEP_SUMMARY"
             else
               rm -rf "tapes/$d"
-              why=$([ -z "$issue" ] && echo "no published product slice" || { [[ "$d" < "$lag1_first" ]] && echo "before the lag-1 archive ($lag1_first)" || echo "its writer's tape has expired and no copy was kept"; })
+              why=$([[ "$d" < "$lag1_first" ]] && echo "before the lag-1 archive ($lag1_first)" || { [ "$at" = published ] && echo "its writer's tape has expired and no copy was kept" || echo "no published product, so no tape"; })
               echo "- $d: skipped, $why" >> "$GITHUB_STEP_SUMMARY"
             fi
             d=$(date -u -d "$d + 1 day" +%Y-%m-%d)

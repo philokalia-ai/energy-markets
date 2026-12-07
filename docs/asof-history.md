@@ -23,6 +23,13 @@ published. A history day is the product slot re-run: the `lead1` profile at that
 weather tape of the run that wrote it. There is no other builder; `run_retro` reads the final store and is not
 as-of.
 
+**A day with no published product** is re-run at the slot's nominal issue, D-1 09:05 UTC (`NOMINAL_ISSUE_UTC` in the
+workflow; the lead1 slot has issued about 09:05 since 4 Dec 2026, and earlier products were issued 08:18–10:06).
+Everything else is the same rule: the same as-of mask, the same weather. Only days before the first tape can be
+built this way, because from then on no writer means no tape, and the day is skipped. An unreadable forecast API is
+not "no product": `bin/forecast_health.py` raises when no zone answers, and the plan skips and flags the day. The
+rows are not tagged apart; their `prediction_made_utc` is D-1 09:05:00.
+
 **One identity.** `bin/physics_identity.sh` names a commit's physics: a hash of `src/`, `bin/*.jl`,
 `bin/forecast_profile_env.sh`, `Project.toml`, `Manifest*.toml` and `data/`. A docs, web, workflow or Python change
 keeps it. The list is deliberately wide. A missed path would mix two physics in one history without anyone
@@ -102,5 +109,4 @@ store. Once it reaches the extract, the as-of rule uses it (a follow-up PR).
 - **The overlay's reader.** `bin/emit_tsfm_overlay.py` still reads `forecast_prices`. #501 makes it read
   `forecast_history` for its own checkout's identity, with no fallback to the live rows. It merges after the first
   rebuild with this change has been dispatched and approved, so that its windows are full from its first day: at
-  D = 8 Dec 2026 the 60 days lack only 22 Oct and the 87 days of `-phys` lack 2, 3 and 22 Oct, the days with
-  no published product.
+  D = 8 Dec 2026 the 60 days (9 Oct–7 Dec) and the 87 days of `-phys` (12 Sep–7 Dec) are all built.
