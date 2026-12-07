@@ -6,8 +6,11 @@
 # The extract holds every row ingested up to its build (02:00 UTC). A row counts as known at the issue when the
 # publisher's own stamp is at or before it, which is what the store would have held had every pull been on time:
 #   entsoe.offered_transfer_capacities_{implicit,explicit}   update_time_utc <= issue        (ENTSO-E export stamp)
-#   jao.max_exchanges, jao.hub_net_positions                  last_modified_utc <= issue, or NULL: the Core rows
-#                                                              carry no stamp and count as published (`asof_predicate`)
+#   jao.max_exchanges, jao.hub_net_positions                  last_modified_utc <= issue; a row with no stamp (Core)
+#                                                              counts once jao.fetch_log.first_seen_at of its (ccr,
+#                                                              business day) is at or before the issue, from
+#                                                              JAO_FIRST_SEEN_DAY on; before it, or with no first_seen_at,
+#                                                              as published (`asof_predicate`)
 #   entsoe.unavailability_{of_production_and_generation_units,in_the_transmission_grid}
 #                                                              version_publication_timestamp_utc < issue
 #   simulations.input_corrections                             created_at <= issue
@@ -71,16 +74,45 @@ function asof_weather(issue::DateTime, wx::AbstractString)
 end
 
 """
-    asof_predicate(schema, table, issue) -> String
+The first JAO business day whose `jao.fetch_log.first_seen_at` (ceres, pankgeorg/ceres#741) is when its rows first
+reached the store. ceres stamps from its first pull after that merge (6 Dec 2026 19:36Z), which re-fetched 4–7 Dec,
+already stored: their stamp is that pull, hours after they arrived. From 8 Dec the first fetch stamps the day. Before
+this day the rows without a publisher stamp count as published at any issue, as they always did.
+"""
+const JAO_FIRST_SEEN_DAY = Date("2026-12-08")
+
+"""
+    jao_business_day(col) -> SQL
+
+The JAO business day (Europe/Brussels date) of the naive-UTC hour `col`. A (ccr, UTC day) fetch first holds the hours
+of its own business day; the late-evening UTC hours of the next one arrive with that day's publication, whose pull
+re-fetches the UTC day just before stamping the next. So `first_seen_at` of the business day is when the hour
+arrived. EU summer time (UTC+2) runs from the last Sunday of March to the last Sunday of October, 01:00 UTC; plain
+SQL, no ICU extension.
+"""
+function jao_business_day(col::AbstractString)
+    last_sunday(m) = "(make_date(year($col), $m, 31) - CAST(dayofweek(make_date(year($col), $m, 31)) AS INTEGER))"
+    summer = "($col >= $(last_sunday(3)) + INTERVAL 1 HOUR AND $col < $(last_sunday(10)) + INTERVAL 1 HOUR)"
+    return "CAST($col + CASE WHEN $summer THEN INTERVAL 2 HOUR ELSE INTERVAL 1 HOUR END AS DATE)"
+end
+
+"""
+    asof_predicate(schema, table, issue; fetch_log=true) -> String
 
 The as-of rule: the SQL predicate that keeps the rows of `schema.table` known at `issue` ("" = the whole table).
+JAO rows without a publisher stamp (Core) count from `first_seen_at` of their (ccr, business day) in the extract's
+`jao.fetch_log`; with `fetch_log = false` (an extract without it, see `asof_overlay`) as published.
 """
-function asof_predicate(s::AbstractString, t::AbstractString, issue::DateTime)
+function asof_predicate(s::AbstractString, t::AbstractString, issue::DateTime; fetch_log::Bool=true)
     ts = "TIMESTAMP '$(issue)'"
     s == "entsoe" && t in ("offered_transfer_capacities_implicit", "offered_transfer_capacities_explicit") &&
         return "update_time_utc <= $ts"
-    s == "jao" && t in ("max_exchanges", "hub_net_positions") &&
+    s == "jao" && t in ("max_exchanges", "hub_net_positions") && !fetch_log &&
         return "(last_modified_utc <= $ts OR last_modified_utc IS NULL)"
+    s == "jao" && t in ("max_exchanges", "hub_net_positions") &&
+        return "(last_modified_utc <= $ts OR (last_modified_utc IS NULL AND NOT EXISTS (SELECT 1 FROM " *
+               "src.jao.fetch_log f WHERE f.ccr = $t.ccr AND f.day = $(jao_business_day("$t.date_time_utc")) " *
+               "AND f.day >= DATE '$(JAO_FIRST_SEEN_DAY)' AND f.first_seen_at > $ts)))"
     s == "entsoe" && t in ("unavailability_of_production_and_generation_units", "unavailability_in_the_transmission_grid") &&
         return "version_publication_timestamp_utc < $ts"
     s == "simulations" && t == "input_corrections" && return "created_at <= $ts"
@@ -91,15 +123,29 @@ end
     asof_overlay(extract, path, issue)
 
 A DuckDB file at `path` with one view per table of `extract` (attached READ_ONLY), filtered by `asof_predicate`.
+An extract without `jao.fetch_log` (built before it was carried) keeps the old JAO rule only while it holds no
+unstamped JAO row of JAO_FIRST_SEEN_DAY or later: such a row needs its `first_seen_at`, so the overlay refuses.
 """
 function asof_overlay(extract::AbstractString, path::AbstractString, issue::DateTime)
     isfile(path) && rm(path)
     db = DuckDB.DB(path); con = DBInterface.connect(db)
     try
         DBInterface.execute(con, "ATTACH '$(replace(extract, "'" => "''"))' AS src (READ_ONLY)")
-        for r in collect(DBInterface.execute(con, "SELECT table_schema AS s, table_name AS t FROM information_schema.tables " *
+        tables = collect(DBInterface.execute(con, "SELECT table_schema AS s, table_name AS t FROM information_schema.tables " *
                                                   "WHERE table_catalog = 'src'"))
-            p = asof_predicate(r.s, r.t, issue)
+        have = Set((String(r.s), String(r.t)) for r in tables)
+        fetch_log = ("jao", "fetch_log") in have
+        if !fetch_log
+            for t in ("max_exchanges", "hub_net_positions")
+                ("jao", t) in have || continue
+                n = only(collect(DBInterface.execute(con, "SELECT count(*) AS n FROM src.jao.$t WHERE last_modified_utc IS NULL " *
+                    "AND $(jao_business_day("date_time_utc")) >= DATE '$(JAO_FIRST_SEEN_DAY)'"))).n
+                n == 0 || error("$extract holds $n unstamped jao.$t row(s) of $JAO_FIRST_SEEN_DAY or later but no " *
+                                "jao.fetch_log: their as-of rule needs first_seen_at (bin/refresh_duckdb_extract.jl carries it)")
+            end
+        end
+        for r in tables
+            p = asof_predicate(r.s, r.t, issue; fetch_log=fetch_log)
             DBInterface.execute(con, "CREATE SCHEMA IF NOT EXISTS \"$(r.s)\"")
             DBInterface.execute(con, "CREATE VIEW \"$(r.s)\".\"$(r.t)\" AS SELECT * FROM src.\"$(r.s)\".\"$(r.t)\"" *
                                      (isempty(p) ? "" : " WHERE $p"))

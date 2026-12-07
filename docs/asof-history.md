@@ -109,10 +109,17 @@ workflow names it (`LAG1_ARCHIVE`) and pins its sha256 (`LAG1_ARCHIVE_SHA256`).
 - **The owner copies it once** to `/opt/euphemia/data/asof-history/` on the runner server. It can be deleted after
   D = 4 Mar 2027, when no lag-1 day is read any more.
 
-**JAO.** Core JAO rows carry no publisher stamp and count as published at any issue. Since 4 Dec, Core has been
-published before the product slot (08:15–08:55 against an issue around 09:05), so this is right on recent days but
-not on every day. ceres `jao.fetch_log.first_seen_at` (pankgeorg/ceres#741) records when rows first reached the
-store. Once it reaches the extract, the as-of rule uses it (a follow-up PR).
+**JAO.** Core JAO rows carry no publisher stamp. ceres `jao.fetch_log.first_seen_at` (pankgeorg/ceres#741) records
+when the rows of a (ccr, UTC day) first reached the store, and the extract carries the table.
+- **The rule** (`asof_predicate`): an unstamped row counts at an issue once `first_seen_at` of its (ccr, business
+  day) is at or before it. The business day is the row's Europe/Brussels date: the late-evening UTC hours arrive
+  with the next day's publication.
+- **From when** (`JAO_FIRST_SEEN_DAY`): this applies from business day 8 Dec 2026. ceres's first stamping pull
+  (6 Dec 19:36Z) re-fetched 4–7 Dec, which were already stored, so their stamp is that pull and not their arrival.
+- **Before 8 Dec, or without `first_seen_at`:** the old rule holds, so an unstamped row counts as published at any
+  issue. Since 4 Dec, Core has been published before the product slot (08:15–08:55 against an issue around 09:05).
+- **An extract without `jao.fetch_log`** is read under the old rule only while it holds no unstamped row of 8 Dec
+  or later. Otherwise the re-run refuses.
 
 ## The reader
 
