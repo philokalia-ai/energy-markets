@@ -127,7 +127,7 @@ function stage_select(con, kind, op_id, p)
     elseif kind == "history_slice"
         sel = "SELECT identity, market_date, CAST(date_time_utc AS TIMESTAMPTZ) AS date_time_utc, bidding_zone, " *
               "price_eur_mwh, CAST(prediction_made_utc AS TIMESTAMPTZ) AS prediction_made_utc, lead_days, code_version, " *
-              "input_mode, resolution_code FROM r.simulations.transfer_history_rows WHERE transfer_op_id = $op_id"
+              "input_mode, resolution_code, weather FROM r.simulations.transfer_history_rows WHERE transfer_op_id = $op_id"
     elseif kind == "score_q15"
         score_keys!(con, p)
         sel = "SELECT $(join(SCORE_PK, ", ")), $(join(first.(SCORE_Q15), ", ")) FROM r.simulations.forecast_scores " *
@@ -273,7 +273,7 @@ function plpgsql_score_q15(op_id, p, st)
 end
 
 const HISTORY_COLS = "identity, market_date, date_time_utc, bidding_zone, price_eur_mwh, prediction_made_utc, lead_days, " *
-                     "code_version, input_mode, resolution_code"
+                     "code_version, input_mode, resolution_code, weather"
 
 """history_slice (bin/asof_replay.jl --history; docs/asof-history.md): the as-of re-run of one slice under one physics
 identity replaces that identity's slice in simulations.forecast_history (created here on first use). Never touches
@@ -291,9 +291,12 @@ function plpgsql_history_slice(op_id, p, st)
         code_version int NOT NULL, input_mode text NOT NULL, resolution_code text NOT NULL,
         built_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (identity, date_time_utc, bidding_zone, lead_days, input_mode));
+      -- what the re-run read: the writer's tape, or the lag-1 vintage (a day before the first tape; asof_replay.jl)
+      ALTER TABLE simulations.forecast_history ADD COLUMN IF NOT EXISTS weather text NOT NULL DEFAULT 'tape';
       IF NOT EXISTS (SELECT 1 FROM $st) THEN RAISE EXCEPTION '$who: REFUSING, no rows staged'; END IF;
-      IF EXISTS (SELECT 1 FROM $st WHERE NOT ($slice) OR date_time_utc <= prediction_made_utc) THEN
-        RAISE EXCEPTION '$who: REFUSING, a staged row is outside the slice or at or before its issue';
+      IF EXISTS (SELECT 1 FROM $st WHERE NOT ($slice) OR date_time_utc <= prediction_made_utc
+                 OR weather NOT IN ('tape', 'lag1')) THEN
+        RAISE EXCEPTION '$who: REFUSING, a staged row is outside the slice, at or before its issue, or of unknown weather';
       END IF;
       DELETE FROM simulations.forecast_history WHERE $slice;
       INSERT INTO simulations.forecast_history ($HISTORY_COLS) SELECT $HISTORY_COLS FROM $st;
