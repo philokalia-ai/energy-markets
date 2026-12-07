@@ -93,7 +93,8 @@ does not.
   was worth −12.3 MAE [−27.2, +0.9] (livegap-1206). Lag-1 days are as-of and on one physics, but their weather is a
   day older than the live run's.
 - **Ageing out.** The two kinds never cover the same day. The last lag-1 day (6 Dec) leaves the 60-day window on
-  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027.
+  D = 5 Feb 2027 and the 87-day window (`-phys`) on D = 4 Mar 2027. The overlay prints how many lag-1 days its
+  window holds.
 
 **The lag-1 archive.** One fixed file holds the lag-1 values the re-run reads (every cell × variable of
 `bin/export_weather_vintages.jl`) for 8 Sep–6 Dec 2026:
@@ -113,9 +114,20 @@ published before the product slot (08:15–08:55 against an issue around 09:05),
 not on every day. ceres `jao.fetch_log.first_seen_at` (pankgeorg/ceres#741) records when rows first reached the
 store. Once it reaches the extract, the as-of rule uses it (a follow-up PR).
 
-## Not in this change
+## The reader
 
-- **The overlay's reader.** `bin/emit_tsfm_overlay.py` still reads `forecast_prices`. #501 makes it read
-  `forecast_history` for its own checkout's identity, with no fallback to the live rows. It merges after the first
-  rebuild with this change has been dispatched and approved, so that its windows are full from its first day: at
-  D = 8 Dec 2026 the 60 days (9 Oct–7 Dec) and the 87 days of `-phys` (12 Sep–7 Dec) are all built.
+`bin/emit_tsfm_overlay.py --mode postsim` (`sim_from_db`) reads the sim covariate from two places:
+
+- **Days before D:** the history of its own checkout's identity (`HISTORY_SQL`).
+- **D itself:** D's live lead-1 vintages (`SIM_SQL`), because D's re-run does not exist yet at the overlay's issue.
+
+It refuses (ValueError, so the job fails) when the history lacks more than `HISTORY_GAP_DAYS` (3) of the window's
+market days: 60, or 87 for the `-phys` arm. It never falls back to the live rows. Such a day keeps its 06:30
+pre-gate overlay, as on any day the post-sim job fails.
+
+- **Cold start after a physics merge.** The new identity has no history until the rebuild has run (about 2.5 h,
+  outside the protected windows). A merge in the afternoon or evening, dispatched at once, loses no post-sim day.
+  A merge between about 05:20 and 10:40 UTC loses that day's.
+- **Before the first tape.** Days 12 Sep–6 Dec 2026 are built from the lag-1 archive. The three days with no
+  published product (2, 3 and 22 Oct) are built at the nominal issue, so a rebuild fills both windows at once with
+  no day missing.

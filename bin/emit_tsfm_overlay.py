@@ -19,8 +19,11 @@ Information set (enforced in `build_context` / `sim_known`, tested in test/test_
     sim rows with prediction_made_utc <= issue_utc, where issue_utc = the latest made time of D's
     lead-1 sim AT OR BEFORE the D-1 gate (12:00 Brussels: 11:00 UTC in winter, 10:00 in summer). D's lead-1 sim was made 08:16-10:06 UTC D-1
     in Sep-Nov 2026; a vintage made after the gate is never used (an earlier one is, if it exists),
-    and the run refuses (ValueError) only when no vintage of D's lead-1 sim was made by the gate.
+    and the run refuses (ValueError) when no vintage of D's lead-1 sim was made by the gate.
     `after_gate` (issue_utc > the D-1 gate) therefore stays False in postsim.
+    The days before D come from the as-of physics history of this checkout's physics identity
+    (simulations.forecast_history, docs/asof-history.md), never from the live record; the run also refuses
+    when that history lacks more than HISTORY_GAP_DAYS of the window (`sim_from_db`).
   * input_mode in the output says which of the two a row is.
   * TSFM_ARM=timestral-209m-phys (opt-in, postsim only): the phase-2 physics arm C — known-future
     covariates [sim, residual load = ENTSO-E D-1 load - wind - solar forecasts, gas-CCGT SRMC =
@@ -120,14 +123,26 @@ CREATE TABLE IF NOT EXISTS simulations.tsfm_overlay (
     UNIQUE (bidding_zone, market_date, date_time_utc, quantity, input_mode, model_version));
 CREATE INDEX IF NOT EXISTS tsfm_overlay_date_idx ON simulations.tsfm_overlay (market_date);
 """
-# LIVE covariate: genuine live rows only. Retro rows (is_retro, e.g. the cv44 backfill) are written
-# later than the live issue of subsequent days, so without this filter they would enter later live
-# runs' sim history and win the latest-made dedupe.
+# LIVE covariate of the delivery day D itself: D's genuine live lead-1 vintages only (sim_from_db reads it
+# over D's hours). Retro rows (is_retro, e.g. the cv44 backfill) are written later than the live issue,
+# so without this filter they would win the latest-made dedupe.
 SIM_SQL = """
 SELECT bidding_zone zone, date_time_utc t, price_eur_mwh sim, prediction_made_utc made
 FROM simulations.forecast_prices
 WHERE lead_days = 1 AND input_mode LIKE 'weather%' AND NOT coalesce(is_retro, false)
   AND date_time_utc >= ? AND date_time_utc < ?"""
+
+# HISTORY covariate of the days before D: the as-of physics history (docs/asof-history.md) of ONE physics
+# identity, this checkout's (bin/physics_identity.sh): every past day re-run on the physics that wrote D, never
+# the live record, which mixes every commit and network protocol its writers ran. No fallback to live rows.
+HISTORY_SQL = """
+SELECT bidding_zone zone, date_time_utc t, price_eur_mwh sim, prediction_made_utc made, market_date, weather
+FROM simulations.forecast_history
+WHERE identity = ? AND lead_days = 1 AND input_mode LIKE 'weather%'
+  AND date_time_utc >= ? AND date_time_utc < ?"""
+# Market days of the window the history may lack (a day with no published product, or whose build failed):
+# their covariate hours are NaN, as for any absent sim. More missing days refuse the post-sim overlay.
+HISTORY_GAP_DAYS = 3
 
 # BACKFILL covariate: the retro rows of ONE reset_tag; `made` = retro_of_utc (the natural instant the
 # row stands in for), `computed` = prediction_made_utc (when it was actually computed).
@@ -494,10 +509,41 @@ def physics_from_store(con, delivery, ctx_hours=PHYS_CTX_HOURS):
     return load, res, con.execute(FUEL_SQL).df()
 
 
-def sim_from_db(con, delivery, days=60):
-    """Lead-1 weather-track sim rows (all vintages) for the post-sim covariate, from the store."""
-    end = day_start_utc(pd.Timestamp(delivery) + pd.Timedelta(days=1))
-    df = con.execute(SIM_SQL, [end - pd.Timedelta(days=days + 1), end]).df()
+def physics_identity() -> str:
+    """This checkout's physics identity (bin/physics_identity.sh): the history the overlay may read."""
+    import subprocess
+    root = Path(__file__).resolve().parent.parent
+    return subprocess.run(["bash", str(root / "bin" / "physics_identity.sh")], cwd=root, check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def sim_from_db(con, delivery, days=60, identity=None):
+    """Lead-1 weather-track sim rows for the post-sim covariate, from the store: D's own live vintages
+    (SIM_SQL) and, for the `days` market days before D, the as-of history of `identity` (default: this
+    checkout's; HISTORY_SQL). Raises ValueError when that history lacks more than HISTORY_GAP_DAYS of them
+    (the cold start after a physics change, until asof-history.yml has rebuilt it): never live rows instead."""
+    identity = identity or physics_identity()
+    d = pd.Timestamp(delivery).normalize()
+    start, end = day_start_utc(d), day_start_utc(d + pd.Timedelta(days=1))
+    try:
+        hist = con.execute(HISTORY_SQL, [identity, end - pd.Timedelta(days=days + 1), start]).df()
+    except Exception as e:  # noqa: BLE001 - a store without the table: no history at all
+        if "forecast_history" not in str(e):
+            raise
+        hist = pd.DataFrame(columns=["zone", "t", "sim", "made", "market_date", "weather"])
+    want = {(d - pd.Timedelta(days=i)).date() for i in range(1, days + 1)}
+    have = {pd.Timestamp(x).date() for x in hist.market_date.unique()}
+    missing = sorted(want - have)
+    if len(missing) > HISTORY_GAP_DAYS:
+        raise ValueError(f"the as-of physics history of identity {identity} covers {days - len(missing)} of the "
+                         f"{days} market days before {d.date()} (missing {missing[0]}..{missing[-1]}, "
+                         f"{len(missing)} days; at most {HISTORY_GAP_DAYS} may be): refusing the post-sim overlay. "
+                         "Rebuild it: dispatch .github/workflows/asof-history.yml (docs/asof-history.md)")
+    lag1 = hist[hist.weather == "lag1"].market_date.nunique()
+    print(f"physics history {identity}: {len(have & want)} of {days} market days before {d.date()}, "
+          f"{lag1} of them on the lag-1 weather vintage (days before the first tape)")
+    live = con.execute(SIM_SQL, [start, end]).df()
+    df = pd.concat([hist.drop(columns=["market_date", "weather"]), live], ignore_index=True)
     for c in ("t", "made"):
         df[c] = pd.to_datetime(df[c], utc=True).dt.tz_localize(None)
     return df
