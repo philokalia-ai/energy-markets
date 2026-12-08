@@ -95,13 +95,17 @@ def hourly_actuals(con, start, end, role="input"):
         QUALIFY row_number() OVER (PARTITION BY map_code,date_time_utc
           ORDER BY try_cast(trim(sequence) AS INTEGER) DESC NULLS LAST,
                    update_time_utc DESC, resolution_code, instance_code)=1)
-      SELECT zone,date_trunc('hour',t) AS t,round(avg(actual),8) AS actual
+      SELECT zone,date_trunc('hour',t) AS t,round(avg(actual ORDER BY actual),8) AS actual
       FROM dedup GROUP BY 1,2 ORDER BY 1,2
     """, [start, end]).df())
 
 
 def hourly_forecasts(con, start, end, *, cutoff_offset=None, snapshots=True):
-    """Max covered hours/type, coarser on ties; as-of groups use local days."""
+    """Max covered hours/type, coarser on ties; as-of groups use local days.
+
+    Every average is ordered (`avg(x ORDER BY x)`): a plain DuckDB avg over DOUBLE sums in the
+    order its threads meet the rows, so the same data gave features differing in the last bits
+    from run to run, enough to move the logistic fit (see fit_logistic)."""
     # For an as-of snapshot, discard unavailable raw revisions BEFORE choosing
     # resolution/coverage. Future publication coverage must not pick a feature.
     # ::TIMESTAMP first: a no-op on the extract's naive UTC column; on a timestamptz column (postgres
@@ -138,11 +142,11 @@ def hourly_forecasts(con, start, end, *, cutoff_offset=None, snapshots=True):
               PARTITION BY zone,d,kind ORDER BY nh DESC,
               CASE resolution_code WHEN 'PT60M' THEN 60 WHEN 'PT30M' THEN 30 ELSE 15 END DESC)=1),
           slots AS (
-            SELECT r.zone,r.t,r.kind,avg(r.mw) AS mw,max(r.stamp) AS stamp
+            SELECT r.zone,r.t,r.kind,avg(r.mw ORDER BY r.mw) AS mw,max(r.stamp) AS stamp
             FROM raw r JOIN best b ON r.zone=b.zone AND r.delivery_group=b.d
               AND r.kind=b.kind AND r.resolution_code=b.resolution_code GROUP BY 1,2,3)
-          SELECT zone,date_trunc('hour',t) AS t,kind,avg(mw) AS mw,max(stamp) AS stamp
-          FROM slots GROUP BY 1,2,3
+          SELECT zone,date_trunc('hour',t) AS t,kind,avg(mw ORDER BY mw) AS mw,max(stamp) AS stamp
+          FROM slots GROUP BY 1,2,3 ORDER BY 1,2,3
         """, [start, end]).df()))
     raw = pd.concat(frames, ignore_index=True)
     raw = raw[raw.zone.isin(ZONES)]
@@ -257,8 +261,19 @@ def build_features(actuals, forecasts, variant, *, settled_lag=1):
     return df, f.astype(float)
 
 
+FIT_MAX_ITER = 100
+
+
 def fit_logistic(x, y):
-    """Fixed L2 C=1, no class weighting or tuning (preserves base rates)."""
+    """Fixed L2 C=1, no class weighting or tuning (preserves base rates).
+
+    Solved by Newton's method (sklearn's newton-cholesky), not L-BFGS. Same objective, so the same
+    model where L-BFGS converged. L-BFGS needed 87-276 of its 300 iterations on these designs (the
+    hour and weekday dummies are collinear with the intercept and the share columns with one
+    another; only the L2 term keeps the problem well posed), and its count moved by tens with
+    last-bit changes of the input, so the same day converged in one run and not in the next.
+    Newton converges in about 10 iterations, and the solution moves by ~1e-11 under such
+    changes."""
     x = np.asarray(x, dtype=float)
     missing = ~np.isfinite(x)
     # Fit scaling on this origin's training data only. All-missing columns are
@@ -272,9 +287,9 @@ def fit_logistic(x, y):
     design = np.c_[(filled - mean) / scale, missing.astype(float)]
     if len(np.unique(y)) < 2:
         return {"mean": mean, "scale": scale, "active": active, "constant": (np.sum(y) + 1) / (len(y) + 2)}
-    model = LogisticRegression(C=1, solver="lbfgs", max_iter=300, tol=1e-6)
+    model = LogisticRegression(C=1, solver="newton-cholesky", max_iter=FIT_MAX_ITER, tol=1e-8)
     model.fit(design, y)
-    if int(model.n_iter_[0]) >= 300:
+    if int(model.n_iter_[0]) >= FIT_MAX_ITER:
         raise RuntimeError("Logistic fit did not converge within its fixed budget")
     return {"mean": mean, "scale": scale, "active": active,
             "coef": model.coef_[0], "intercept": float(model.intercept_[0])}
