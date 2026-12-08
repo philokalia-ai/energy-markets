@@ -127,6 +127,50 @@ class CollapseProbabilityTest(unittest.TestCase):
         self.assertEqual(a.actual.iloc[0], 0)
         self.assertTrue(a.actual.iloc[0] <= 0)
 
+    def test_forecast_averages_do_not_depend_on_row_order(self):
+        # A plain avg over DOUBLE sums in scan order, so the same rows stored in another order gave
+        # features differing in the last bits, and the logistic fit with them (8 Dec 2026).
+        rng = np.random.default_rng(7)
+        t = pd.Timestamp("2026-09-20") + pd.to_timedelta(np.arange(400 * 4) * 15, unit="min")
+        rows = pd.DataFrame({"area_map_code": "GR", "date_time_utc": t, "resolution_code": "PT15M",
+                             "total_load_mw": rng.lognormal(8, 3, len(t)) * rng.choice([1, 1e-6, 1e6], len(t)),
+                             "update_time_utc": pd.Timestamp("2026-09-19 05:00"), "area_type_code": "BZN"})
+        out = []
+        for seed in (1, 2, 3):
+            con = duckdb.connect(":memory:", config={"threads": 4})
+            con.execute("CREATE SCHEMA entsoe")
+            shuffled = rows.sample(frac=1, random_state=seed)
+            con.execute("CREATE TABLE entsoe.day_ahead_total_load_forecast AS SELECT * FROM shuffled")
+            con.execute("""CREATE TABLE entsoe.generation_forecasts_for_wind_and_solar
+              (area_map_code VARCHAR,date_time_utc TIMESTAMP,resolution_code VARCHAR,
+               production_type VARCHAR,day_ahead_generation_forecast_mw DOUBLE,
+               update_time_utc TIMESTAMP,area_type_code VARCHAR)""")
+            fc = cp.hourly_forecasts(con, "2026-09-20", "2026-10-08", snapshots=False)
+            out.append(fc.sort_values("t").load.to_numpy())
+        self.assertEqual(len(out[0]), 400)
+        self.assertEqual(out[0].tobytes(), out[1].tobytes())
+        self.assertEqual(out[0].tobytes(), out[2].tobytes())
+
+    def test_fit_converges_and_ignores_last_bit_noise(self):
+        # Shaped like the collapse design: hour and weekday dummies (collinear with the intercept),
+        # shares that sum to one, missing flags, rare events. Same input, same coefficients; last-bit
+        # input noise must not move the probabilities. (The real designs, where L-BFGS needed up
+        # to 276 of its 300 iterations, are not fixtures; see the PR for them.)
+        rng = np.random.default_rng(0)
+        n = 20000
+        hour, dow = rng.integers(0, 24, n), rng.integers(0, 7, n)
+        res = np.clip(rng.beta(2, 5, n) * 1.5, 0, 4)
+        res[rng.random(n) < 0.3] = np.nan
+        x = np.c_[np.eye(24)[hour], np.eye(7)[dow], res, 1 - res, res * (dow >= 5), rng.normal(size=(n, 6))]
+        z = -5 + 4 * np.nan_to_num(res) + 1.5 * (hour >= 10) * (hour <= 15) + (dow >= 5)
+        y = (rng.random(n) < 1 / (1 + np.exp(-z))).astype(int)
+        self.assertTrue(0.005 < y.mean() < 0.1)
+        model = cp.fit_logistic(x, y)
+        again = cp.fit_logistic(x.copy(), y)
+        np.testing.assert_array_equal(model["coef"], again["coef"])
+        noisy = cp.fit_logistic(x * (1 + 1e-12 * rng.standard_normal(x.shape)), y)
+        np.testing.assert_allclose(cp.predict_logistic(noisy, x), cp.predict_logistic(model, x), rtol=0, atol=1e-9)
+
     def test_publication_filter_precedes_resolution_selection(self):
         con = duckdb.connect(":memory:")
         con.execute("CREATE SCHEMA entsoe")
