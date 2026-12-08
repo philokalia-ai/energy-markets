@@ -106,10 +106,6 @@ include(joinpath(@__DIR__, "..", "bin", "extract_common.jl"))
         @test byname["entsoe.unavailability_of_production_and_generation_units"].refresh == :replace
         @test byname["entsoe.aggregated_hydro_storage_filling_rate"].refresh == :replace
         @test byname["entsoe.physical_flows"].refresh == :append
-        # the JAO first-arrival log (bin/asof_replay.jl's rule for unstamped Core rows): all of it, replaced
-        fl = byname["jao.fetch_log"]
-        @test fl.refresh == :replace && fl.window === nothing && isempty(fl.ts_col) && fl.sort_by == "ccr, day"
-        @test build_where_args(fl) == ("", Any[])
         agen = byname["entsoe.actual_generation_output_per_generation_unit"]
         @test agen.window == (Date(2026, 1, 1) - Day(90), Date(2026, 7, 1))
         @test byname["entsoe.aggregated_generation_per_type"].window ==

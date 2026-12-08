@@ -283,10 +283,6 @@ println()
         @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_asof_history.jl"))`)
     end
 
-    @testset "as-of rule of unstamped JAO rows: jao.fetch_log first_seen_at (own process)" begin
-        @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_asof_jao.jl"))`)
-    end
-
     @testset "Postgres guard: no LibPQ connection under the DuckDB store (own process)" begin
         @test success(`$(Base.julia_cmd()) --startup-file=no --project=$(dirname(Base.active_project())) $(joinpath(@__DIR__, "test_pg_guard.jl"))`)
     end

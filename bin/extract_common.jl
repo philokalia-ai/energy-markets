@@ -339,10 +339,6 @@ function entsoe_table_specs(zones::Vector{String};
     push!(specs, mkspec(schema="jao", table="hub_net_positions",
         ts_col="date_time_utc", window=(aux_back, end_excl),
         sort_by="ccr, hub, date_time_utc"))
-    # When each (ccr, UTC day) of JAO rows first reached the store (ceres, pankgeorg/ceres#741): the as-of rule of
-    # the rows without a publisher stamp (Core; bin/asof_replay.jl JAO_FIRST_SEEN_DAY). Small (two CCRs × days since
-    # go-live) and updated in place at every pull (n_rows, fetched_at) → wholesale :replace, all of it.
-    push!(specs, mkspec(schema="jao", table="fetch_log", sort_by="ccr, day", refresh=:replace))
 
     push!(specs, mkspec(schema="entsoe", table="physical_flows",
         ts_col="date_time_utc", window=(aux_back, end_excl),
