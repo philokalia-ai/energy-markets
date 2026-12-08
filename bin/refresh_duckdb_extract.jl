@@ -183,22 +183,8 @@ function main()
     summary = NamedTuple[]
     for spec in specs
         fqtn = "$(spec.schema).$(spec.table)"
-        DBInterface.execute(con, "CREATE SCHEMA IF NOT EXISTS $(spec.schema)")
-        exists = duckdb_table_exists(con, spec.schema, spec.table)
-        appended = 0
-        action = ""
-        if spec.refresh == :append && exists
-            appended = append_incremental!(con, spec; today=today, horizon_days=HORIZON_DAYS)
-            action = "append"
-        elseif spec.refresh == :append   # bootstrap a table this extract never had
-            appended = build_table!(con, spec; chunk_threshold=CHUNK_THRESHOLD)
-            action = "bootstrap"
-        else                              # :replace — mutable registry-like table
-            before = exists ? duckdb_rowcount(con, spec) : 0
-            n = build_table!(con, spec; chunk_threshold=CHUNK_THRESHOLD, replace=true)
-            appended = n - before
-            action = "replace"
-        end
+        (action, appended) = refresh_table!(con, spec; today=today, horizon_days=HORIZON_DAYS,
+                                            chunk_threshold=CHUNK_THRESHOLD)
         rows = duckdb_rowcount(con, spec)
         maxts = isempty(spec.ts_col) ? nothing : duckdb_max_ts(con, spec)
         @printf("  %-55s %-9s %+9d rows  (total %10d%s)\n", fqtn, action, appended, rows,

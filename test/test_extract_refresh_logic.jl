@@ -196,6 +196,63 @@ include(joinpath(@__DIR__, "..", "bin", "extract_common.jl"))
     end
 end
 
+@testset "refresh_table!: a table the source has and the extract never had" begin
+    # Refresh run 48059311025 (8 Dec 2026): jao.fetch_log, new to the specs, is in the attached
+    # source (`pg`) but not in the extract. information_schema.tables lists both catalogs, so the
+    # table read as present and its row count failed with "Table with name fetch_log does not exist".
+    db = DuckDB.DB()
+    con = DBInterface.connect(db)
+    DBInterface.execute(con, "ATTACH ':memory:' AS pg")
+    DBInterface.execute(con, "CREATE SCHEMA pg.jao")
+    DBInterface.execute(con, "CREATE TABLE pg.jao.fetch_log(ccr TEXT, day DATE, n_rows INTEGER, " *
+                             "fetched_at TIMESTAMP, first_seen_at TIMESTAMP)")
+    DBInterface.execute(con, "CREATE SCHEMA pg.entsoe")
+    DBInterface.execute(con, "CREATE TABLE pg.entsoe.newtab(zone TEXT, date_time_utc TIMESTAMP, mw DOUBLE)")
+    @test !duckdb_table_exists(con, "jao", "fetch_log")
+    @test !duckdb_table_exists(con, "entsoe", "newtab")
+
+    log = DataFrame(ccr=["core", "core", "nordic"], day=[Date(2026, 12, 8), Date(2026, 12, 9), Date(2026, 12, 9)],
+                    n_rows=Int32[3900, 0, 1200],
+                    fetched_at=[DateTime(2026, 12, 7, 8, 40), DateTime(2026, 12, 8, 8, 40), DateTime(2026, 12, 8, 9, 30)],
+                    first_seen_at=[DateTime(2026, 12, 7, 8, 40), missing, DateTime(2026, 12, 8, 9, 30)])
+    newtab = DataFrame(zone=["GR"], date_time_utc=[DateTime(2026, 12, 8, 22)], mw=[5.0])
+    QUERY_FNS[:fake] = function (sql, args=Any[])
+        tab = (occursin("fetch_log", sql) || any(==("fetch_log"), args)) ? "fetch_log" : "newtab"
+        if occursin("information_schema", sql)
+            return tab == "fetch_log" ?
+                DataFrame(column_name=["ccr", "day", "n_rows", "fetched_at", "first_seen_at"],
+                          data_type=["text", "date", "integer", "timestamp with time zone", "timestamp with time zone"]) :
+                DataFrame(column_name=["zone", "date_time_utc", "mw"],
+                          data_type=["text", "timestamp with time zone", "double precision"])
+        end
+        occursin("count(", lowercase(sql)) && return DataFrame(c=[tab == "fetch_log" ? nrow(log) : nrow(newtab)])
+        return tab == "fetch_log" ? log : newtab
+    end
+    fl = mkspec(source=:fake, schema="jao", table="fetch_log", sort_by="ccr, day", refresh=:replace)
+    @test refresh_table!(con, fl; today=Date(2026, 12, 8), chunk_threshold=10) == ("bootstrap", 3)
+    @test duckdb_table_exists(con, "jao", "fetch_log")
+    got = DataFrame(DBInterface.execute(con, "SELECT * FROM jao.fetch_log ORDER BY ccr, day"))
+    @test got.n_rows == [3900, 0, 1200]
+    @test ismissing(got.first_seen_at[2])
+    # Next night the table is there: a wholesale replace, net change 0 rows.
+    @test refresh_table!(con, fl; today=Date(2026, 12, 9), chunk_threshold=10) == ("replace", 0)
+    push!(log, ("core", Date(2026, 12, 10), Int32(3900), DateTime(2026, 12, 9, 8, 41), DateTime(2026, 12, 9, 8, 41)))
+    @test refresh_table!(con, fl; today=Date(2026, 12, 10), chunk_threshold=10) == ("replace", 1)
+    @test duckdb_rowcount(con, fl) == 4
+
+    # An :append table new to the specs is built, not appended to (append needs a watermark).
+    nt = mkspec(source=:fake, schema="entsoe", table="newtab", ts_col="date_time_utc",
+                sort_by="zone, date_time_utc")
+    @test refresh_table!(con, nt; today=Date(2026, 12, 9), chunk_threshold=10) == ("bootstrap", 1)
+    @test duckdb_rowcount(con, nt) == 1
+    # The source catalog was read, never written.
+    @test DataFrame(DBInterface.execute(con, "SELECT count(*) AS c FROM pg.jao.fetch_log")).c[1] == 0
+
+    delete!(QUERY_FNS, :fake)
+    DBInterface.close!(con)
+    close(db)
+end
+
 println("Extract refresh logic tests passed.")
 
 # Scanner mode (owner rule 2026-11-23): the bulk copies run inside DuckDB via postgres_query;

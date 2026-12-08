@@ -475,11 +475,19 @@ end
 # ---------------------------------------------------------------------------
 duckdb_target(spec) = "\"$(spec.schema)\".\"$(spec.table)\""
 
-"Does `schema.table` exist in the DuckDB extract?"
+"""
+Does `schema.table` exist in the DuckDB extract itself?
+
+Only the connection's default catalog (the extract) counts. information_schema.tables also
+lists every ATTACHed catalog: the refresher's source (`pg`, `wx`; `src` in the offline proof
+mode) holds tables of the same name, and a table the source has but the extract does not would
+otherwise read as present, so its bootstrap would query a table the extract does not have.
+"""
 function duckdb_table_exists(con, schema::String, table::String)
     df = DataFrame(DBInterface.execute(con,
         "SELECT count(*) AS c FROM information_schema.tables " *
-        "WHERE table_schema = '$schema' AND table_name = '$table'"))
+        "WHERE table_catalog = current_database() " *
+        "AND table_schema = '$schema' AND table_name = '$table'"))
     return df.c[1] > 0
 end
 
@@ -628,6 +636,28 @@ function append_incremental!(con, spec; today::Date=Dates.today(), horizon_days:
         total += nrow(df)
     end
     return total
+end
+
+"""
+    refresh_table!(con, spec; today, horizon_days=17, chunk_threshold) -> (action, appended)
+
+The refresher's step for one table (bin/refresh_duckdb_extract.jl): append past the watermark
+when the extract has the table, build it when the extract never had it (`:append` or
+`:replace`: a table added to the specs after the extract was built), re-pull a `:replace`
+table wholesale. `appended` is the net change in rows for a replace.
+"""
+function refresh_table!(con, spec; today::Date, horizon_days::Int=17, chunk_threshold::Int)
+    DBInterface.execute(con, "CREATE SCHEMA IF NOT EXISTS $(spec.schema)")
+    exists = duckdb_table_exists(con, spec.schema, spec.table)
+    if spec.refresh == :append && exists
+        return ("append", append_incremental!(con, spec; today=today, horizon_days=horizon_days))
+    elseif !exists                    # bootstrap a table this extract never had
+        return ("bootstrap", build_table!(con, spec; chunk_threshold=chunk_threshold))
+    else                              # :replace: mutable registry-like table
+        before = duckdb_rowcount(con, spec)
+        n = build_table!(con, spec; chunk_threshold=chunk_threshold, replace=true)
+        return ("replace", n - before)
+    end
 end
 
 # ---------------------------------------------------------------------------
