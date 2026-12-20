@@ -1143,6 +1143,13 @@ const SEE_IMPORT_BACKED_PROFILE = with_profile(SEE_PROFILE;
     import_backstop = true, backstop_scarcity_credit = 1.0)
 
 """
+Iberia (ES/PT): the continental scarcity and peak settings with the import-capacity credit. Until December 2026 both
+zones ran on `SEE_PROFILE`, whose uplifts were tuned on Greece, and the book priced Spanish and Portuguese evenings far
+too high (evepeak-1220). The fleet stays trued to p95 as before: installed-capacity truthing was never tested for Iberia.
+"""
+const IBERIA_PROFILE = with_profile(CONTINENTAL_PROFILE; fleet_truth_mode = :p95)
+
+"""
 Baltic (EE/LT/LV). Tightly coupled to the Nordic hydro system and thermally
 thin; softened scarcity like the continental core. Left close to SEE otherwise —
 their residual error is expected to shrink once the Nordic zones are corrected.
@@ -1187,8 +1194,8 @@ const ZONE_PROFILES = Dict{String,ZoneProfile}(
     "RS" => SEE_IMPORT_BACKED_PROFILE,
     "HU" => with_profile(SEE_IMPORT_BACKED_PROFILE; boundary_book = UA_BOOK_DEFAULT),
     "SI" => SLOVENIA_PROFILE,
-    # Iberia
-    "ES" => SEE_PROFILE, "PT" => SEE_PROFILE,
+    # Iberia: continental uplifts, not the Greek-tuned SEE ones (see IBERIA_PROFILE)
+    "ES" => IBERIA_PROFILE, "PT" => IBERIA_PROFILE,
     # Italy sub-zones (IT-CNORTH: + cv17 import backstop). cv18: the mainland
     # zones + Sicily add the per-unit SRMC spread (±10% — measured prototype
     # corr 0.31→0.68 CSOUTH / 0.75→0.82 NORTH / 0.49→0.72 Sicily, plateau

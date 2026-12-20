@@ -60,10 +60,12 @@ const V10_TRANCHES = [(0.55, 0.95), (0.20, 1.05), (0.15, 1.25), (0.10, 1.60)]
                                                       backstop_scarcity_credit=1.0)
         end
         @test get_zone_profile("ZZ-not-a-zone") === SEE_PROFILE
-        # IBERIA_PROFILE was an alias for SEE_PROFILE and was removed in cv25's
-        # subtraction phase — ES/PT now name SEE_PROFILE directly.
-        @test get_zone_profile("ES") === SEE_PROFILE
-        @test get_zone_profile("PT") === SEE_PROFILE
+        # cv47: ES/PT leave the Greek-tuned SEE uplifts for the continental ones; the
+        # fleet rule (p95) and everything else stay as SEE has them.
+        for z in ("ES", "PT")
+            @test get_zone_profile(z) == with_profile(SEE_PROFILE; scarcity_threshold=1.25,
+                scarcity_kappa=1.5, peak_kappa=0.6, scarcity_import_credit=1.0)
+        end
         # cv17: RO/RS = exact SEE calibration + the import backstop (EU
         # footprint only — the single-zone/5-zone SEE products never consult
         # the registry and force SEE_PROFILE)

@@ -227,7 +227,10 @@
 # cv45 knobs (PUMP, RESERVOIR, HYDRO_CAP, ELASTIC) are deleted. Bundled in the same
 # version: the 15-minute clear (96 periods, CLEAR_RESOLUTION_MINUTES below, pumped
 # storage flat within the hour) is the default; see the ledger.
-const ENERGY_PRICES_CODE_VERSION = 46
+# v46 -> v47: Iberia (ES, PT) on the continental scarcity/peak uplifts and the
+# import-capacity credit (IBERIA_PROFILE) instead of the Greek-tuned SEE profile;
+# no other zone's settings change; see the ledger.
+const ENERGY_PRICES_CODE_VERSION = 47
 
 # The product's clearing resolution (minutes per price period), from cv46: the
 # coupled day clears on 96 quarter-hour periods (1440 ÷ 15) on the per-period

@@ -11,8 +11,8 @@
  *   rMAE = Σ tsfm_mae · tsfm_n / Σ tsfm_mae_naive_d1 · tsfm_n,
  * against the D-1 naive, the comparator of the two-year backtest.
  *
- * Why since the freeze: the current physics (cv46) started on 2026-11-24, and so did the
- * Timestral + physics issue (before that day the site's Timestral line was the 06:30 prices-only
+ * Why since the freeze: the current physics (cv47) started on 2026-12-21; the Timestral + physics
+ * issue started on 2026-11-24 (before that day the site's Timestral line was the 06:30 prices-only
  * issue). So this window is the product as now built. If a zone-day in it was the prices-only
  * issue, the text says how many. The freeze date changes with FREEZE_CODE_VERSION / FREEZE_DATE
  * in bin/scoreboard_windows.jl and FREEZE_LABEL in app.js: change FREEZE_TEXT with them.
@@ -21,7 +21,7 @@
   "use strict";
   var API = new URLSearchParams(window.location.search).get("api") || "https://api.philokalia.ai/api";
   var WINDOW = "since_freeze";
-  var FREEZE_TEXT = "since the freeze (cv46, 24 Nov 2026)";
+  var FREEZE_TEXT = "since the freeze (cv47, 21 Dec 2026)";
 
   function isWeather(m) { return /^weather/.test(m || ""); }
   function finite(v) { return typeof v === "number" && isFinite(v); }

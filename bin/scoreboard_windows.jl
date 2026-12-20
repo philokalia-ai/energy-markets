@@ -22,8 +22,8 @@
 # Kill switch: EXPORT_SINCE_FREEZE=0.
 
 const SINCE_FREEZE_WINDOW = "since_freeze"
-const FREEZE_CODE_VERSION = 46   # v46 changes the Nordic water value ⇒ clock restarts (ledger v46)
-const FREEZE_DATE = Date(2026, 11, 24)   # v46 adoption date (set to the merge day)
+const FREEZE_CODE_VERSION = 47   # v47 changes the Iberian uplifts ⇒ clock restarts (ledger v47)
+const FREEZE_DATE = Date(2026, 12, 21)   # v47 adoption date (set to the merge day)
 "Minimum scored days before the site shows since-freeze numbers (display rule only)."
 const FREEZE_MIN_DAYS = 14
 
