@@ -204,6 +204,8 @@ No zone above 36 MAE remains; the worst residuals are now NO5 (−35), ES/PT
    iteration 1 (document-only this iteration per instructions). Wants its own
    diagnosis pass: Iberia is near-isolated, so this is a book-level (not
    flow-level) object.
+   *(December 2026: part of it was the Greek-tuned uplifts; cv47 moves ES/PT to the
+   continental ones. See the v47 ledger entry.)*
 2. **NO5 (−35) / NO1 (−24)** — the Nordic weekend inter-day storage horizon,
    plus the continental-proxy level drift as the continent got cheaper.
    The deferred third anchoring pass (anchor NO5-class zones against pass-2
