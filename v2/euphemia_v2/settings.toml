@@ -167,3 +167,26 @@ range_hours = { value = 4, why = "that range: mean of the 4 dearest minus mean o
 min_ramp = { value = 2.0, why = "EUR/MWh: smallest ramp, for flat days" }
 max_use = { value = 0.95, why = "share of the day a battery can be charging or discharging" }
 damping = { value = 0.5, why = "its thresholds move half the way to the new prices in each pass" }
+
+[units]
+days = { value = 365, why = "one year: a unit's highest output and its own curve" }
+level_days = { value = 7, why = "its recent output: the seven newest days known at the gate, one full week" }
+max_lag = { value = 30, why = "days searched back for its newest output; units arrive 3 to 9 days late" }
+lag_hours = { value = 20, why = "a day of unit output counts as complete from 20 hours" }
+min_mw = { value = 2, why = "MW: units with a smaller mean output over the last year go to the aggregate row" }
+bins = { value = 12, why = "equal-count price bins of a unit's own curve: fewer than a zone's, units are noisier" }
+own_curve = { value = 0.5, why = "coal, gas, lignite: half by recent output, half by own curve. Best of four on the tuning year in DE_LU and FR (error 44.6% v 46.3% by output alone), confirmed on the test year (46.3% v 48.4%)" }
+min_free = { value = 0.1, why = "a unit with less than 10% of itself available last week is taken by its curve alone" }
+max_scale = { value = 3, why = "recent output is scaled at most three times when a unit returns" }
+
+[book]
+near = { value = [-10, -3, 0, 3, 10], why = "EUR/MWh around the crossing at which every curve is cut; 0 keeps the MW on each side exact" }
+cuts = { value = [-500, -60, -15, 0, 12, 30, 54, 78, 102, 150, 260, 700, 4000], why = "other prices at which curves are cut into steps" }
+min_mw = { value = 0.1, why = "MW: smaller steps join the next one" }
+
+[ranges]
+days = { value = 90, why = "days of past errors: 78% of hours inside on the tuning year, for a stated 80%" }
+min_days = { value = 30, why = "no range from fewer days" }
+block_hours = { value = 4, why = "errors are pooled over blocks of four hours of the day" }
+low = { value = 0.1, why = "lower end: 10% of the errors are below it" }
+high = { value = 0.9, why = "upper end: 10% of the errors are above it" }

@@ -213,7 +213,8 @@ class Reader:
         )
 
     def outages(self):
-        """MW out per zone, technology and delivery day, from the newest message versions published by each day's gate.
+        """MW out per zone, technology and delivery day, from the newest message versions published by each day's gate;
+        the same per unit stays in the table unit_mw.
         All technologies are read: a later version of a message may correct its technology."""
         s, hours = SETTINGS.outages, SETTINGS.gate.outage_hours
         last = self.cal.dates[-1 if self.gate is None else self.gate].date()
@@ -238,8 +239,9 @@ class Reader:
             select code, case when mw > {s.tenth_kw_above} then mw / 10000 when mw > {s.kw_above} then mw / 1000 else mw end mw
             from either where mw > 0"""
         )
-        r = self.c.execute(
-            f"""with version as (select i, v, min(published) published, max(s) s, min(o0) o0, max(o1) o1 from message group by i, v),
+        self.c.execute(
+            f"""create temp table unit_mw as
+            with version as (select i, v, min(published) published, max(s) s, min(o0) o0, max(o1) o1 from message group by i, v),
               valid as (select *, coalesce(lead(published) over (partition by i order by published, v), timestamp '2100-01-01') replaced
                         from version),
               day as (select unnest(generate_series(date '{self.cal.start.date()}', date '{last}', interval 1 day))::date d),
@@ -249,9 +251,11 @@ class Reader:
                   greatest(0, epoch(least(t1, d + interval 23 hour)) - epoch(greatest(t0, d - interval 1 hour))) / 86400.0 share
                 from active join message m using (i, v) left join rating on code = a
                 where t0 < d + interval 23 hour and t1 > d - interval 1 hour),
-              message_mw as (select d, z, t, a, i, least(sum(mw * share), max(rated)) mw, max(rated) rated from part group by all),
-              unit_mw as (select d, z, t, a, least(sum(mw), max(rated)) mw from message_mw group by all)
-            select z, t, d, sum(mw) mw from unit_mw where t in {tuple(FUELLED)} group by all having sum(mw) is not null"""
+              message_mw as (select d, z, t, a, i, least(sum(mw * share), max(rated)) mw, max(rated) rated from part group by all)
+            select d, z, t, a, least(sum(mw), max(rated)) mw from message_mw group by all"""
+        )
+        r = self.c.execute(
+            f"""select z, t, d, sum(mw) mw from unit_mw where t in {tuple(FUELLED)} group by all having sum(mw) is not null"""
         ).df()
         out = np.zeros((len(self.zones), len(FUELLED), self.cal.n_days))
         day = (pd.to_datetime(r.d) - self.cal.start).dt.days.values

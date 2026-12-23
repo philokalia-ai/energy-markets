@@ -1,8 +1,8 @@
 # Euphemia v2
 
 Day-ahead prices for 39 European bidding zones from **measured** supply curves: one method for every zone, no hand-set bids, all
-zones cleared together. It lives beside v1 (the Julia model in `src/`) and shares no code with it. It reads DuckDB files only: the extract, and a small file with
-our own models' load, wind and sun forecasts (table `live_inputs`: zone, series `load` / `wind_and_sun` / `sun`, date_time_utc, mw).
+zones cleared together. It lives beside v1 (the Julia model in `src/`) and shares no code with it. It reads DuckDB files only: the
+extract, and a small file with our own models' load, wind and sun forecasts (table `live_inputs`: zone, series `load` / `wind_and_sun` / `sun`, date_time_utc, mw).
 
     supply of a technology at price P = recent output at this hour + slope x capacity x [ curve(P) - curve(recent prices) ]
 
@@ -22,6 +22,10 @@ our own models' load, wind and sun forecasts (table `live_inputs`: zone, series 
 | `run.py` | clear, move bids by part of yesterday's miss, clear again, pull the published price towards yesterday's |
 | `battery.py` | added batteries, for scenarios |
 | `backtest.py` | command: prices of a range of days to local files |
+| `units.py` | splits a technology's curve over its generating units; never changes a price |
+| `book.py` | the order book behind a day's prices, in the file shape of v1's books |
+| `ranges.py` | an 80% range from the last 90 days' errors |
+| `shadow.py` | command: everything for one day, to local files |
 
 ## Prices of past days
 
@@ -37,6 +41,21 @@ Written to `OUT` as parquet:
 
 A range of days also clears the 90 days before it, because the pull is chosen on their errors. A year takes about five minutes on 9
 cores.
+
+## One day beside v1
+
+    uv run python -m euphemia_v2.shadow EXTRACT.duckdb LIVE.duckdb 2026-12-24 OUT --workers 8
+
+Uses only what was known at the noon gate of the day before, and writes to `OUT/2026-12-24/`: the four files above, `prices` with
+the range `low_80` and `high_80`, and `book`. No workflow runs it, and it uploads nothing. When a day cannot be cleared its prices
+are yesterday's, `proof` says why, and there is no book.
+
+**The range** holds 78% of hours, not quite the 80% it states. When the settled price is above 200 EUR/MWh it holds only about 30%.
+
+**The book** has one row per step of a bid: market_date, zone, ts, side, price, mw, owner, strategy, code_version. It crosses at
+`price_cross`, not at the published `price`. What a unit offers is modelled: a share of its technology's measured curve, by the
+unit's recent output and, for coal, gas and lignite, half by its own past behaviour. These are not the orders companies sent.
+Output that ENTSO-E does not report by unit is in the `AGG-<zone>-<fuel>` rows.
 
 ## Batteries
 
@@ -58,4 +77,5 @@ them are not settled. `tests/faults.py` holds the 30 injected input faults.
 
 The clearing is a convex problem, so its own prices give a lower bound on the cost of any solution. `duality_gap` is the
 distance to that bound in EUR, computed from the full curves. It is zero only at the optimum and shrinks with the square of the
-price step: at the final step of 0.1 EUR/MWh it is 44 to 82 EUR a day on some 750,000 MWh traded between zones.
+price step: at the final step of 0.1 EUR/MWh it is usually 50 EUR a day, on some 750,000 MWh traded between zones,
+and was at most 135 EUR on 584 days.
