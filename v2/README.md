@@ -14,6 +14,37 @@ our own models' load, wind and sun forecasts (table `live_inputs`: zone, series 
 | `checks.py` | compares each day with its own past; bad or missing values get a named fallback that is counted |
 | `links.py` | which links exist (from flows) and their capacity (day before, else sized from flows and prices) |
 | `clearing.py` | the coupled clearing (HiGHS) and its proof: a duality gap computed without the solver |
+| `market.py` | mean prices, fuel cost, and the price each technology reacts to |
+| `curves.py` | measured curves: share of capacity run at each price, past year, renewed monthly; wind and sun switch-off |
+| `slopes.py` | one factor per technology: how far output really moves with price, by two-stage least squares |
+| `fit.py` | puts these together with recent output, known outages and the balance shift |
+| `bids.py` | the bid curves of one day |
+| `run.py` | clear, move bids by part of yesterday's miss, clear again, pull the published price towards yesterday's |
+| `battery.py` | added batteries, for scenarios |
+| `backtest.py` | command: prices of a range of days to local files |
+
+## Prices of past days
+
+    uv run python -m euphemia_v2.backtest EXTRACT.duckdb LIVE.duckdb 2025-07-01 2025-07-31 OUT --workers 8
+
+Written to `OUT` as parquet:
+- `prices`: `price` is what we publish; `price_cross` is where the bids cross, before the pull towards yesterday's price.
+  `bid_move` is the learning step: EUR/MWh by which all bids of the zone were moved in that hour.
+- `days`: `day_mean_last_pass`, the day's mean price that coal, gas, lignite and pumps reacted to in the last pass. With it and
+  `bid_move` every bid curve can be rebuilt exactly. `pull` is the weight of yesterday's price.
+- `proof`: duality gap, power traded, passes, zones held at last week's net export, and why a day failed, if it did.
+- `fallbacks`: what was wrong with the inputs, what was used instead, and for how many hours.
+
+A range of days also clears the 90 days before it, because the pull is chosen on their errors. A year takes about five minutes on 9
+cores.
+
+## Batteries
+
+    Clearing(market, fit).day(d, move, start, batteries=[Battery("GR", 2000, 4000)])
+
+The bids of a battery depend on the prices it makes, so the day is cleared until no hour moves by 0.25 EUR/MWh (without a battery:
+1 EUR/MWh). At 1 EUR, Greece stopped 2 to 4 EUR/MWh short. These answers show how the model settles; they are not tested against real
+fleets.
 
 ## Run the tests
 

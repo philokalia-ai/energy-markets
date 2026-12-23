@@ -74,3 +74,96 @@ cells = { value = 8, why = "price steps per later round" }
 rounds = { value = 12, why = "most rounds; five or six are used" }
 wear = { value = 0.001, why = "EUR/MWh per link: stops power going round in circles" }
 flow_tolerance = { value = 0.001, why = "MW: a flow may exceed its limits by rounding only" }
+gap_limit = { value = 0.001, why = "EUR per MWh traded: a day with a larger duality gap counts as not cleared. The usual gap is 0.00007, the largest on 584 days 0.00024; a price step of 1 EUR gives 0.006" }
+
+[curves]
+days = { value = 365, why = "one full year, so every season is in each curve; 90 days scored the same, 28 worse" }
+bins = { value = 24, why = "equal-count price bins of a curve; 12 was 0.2 EUR/MWh worse" }
+min_bins = { value = 3, why = "a curve needs more than three different bin edges" }
+min_hours = { value = 200, why = "no curve from fewer hours" }
+skipped_days = { value = 14, why = "the first two weeks of the history are not used in curves: no level behind them" }
+first_month = { value = "2023-07-01", why = "first month with curves, half a year into the history" }
+in_use_share = { value = 0.4, why = "a technology counts as in use if reported in 40% of the past year's hours" }
+in_use_mw = { value = 20, why = "and if its mean output was at least 20 MW" }
+half_day = { value = 0.5, why = "coal, gas and lignite follow half the hour's price, half the day's mean: starts are decided for a day" }
+gas_efficiency = { value = 0.495, why = "turns the gas price into EUR/MWh of power (v1's value); only its product with gas price changes matters, constant costs cancel" }
+week = { value = 7, why = "days of the mean price that reservoirs compare with, and of the newest peak output" }
+week_min_days = { value = 4, why = "days needed for the weekly mean price" }
+reservoir_floor = { value = 15, why = "EUR/MWh: smallest weekly mean price reservoirs compare with, avoids division by about zero" }
+
+[capacity]
+quantile = { value = 0.98, why = "capacity of coal, gas, lignite, nuclear = 98% quantile of (daily peak + MW out) over the past year: ignores single bad reports" }
+min_days = { value = 60, why = "days needed for that quantile" }
+max_ratio = { value = 1.3, why = "at most 1.3 x the highest output of the past year: guards against wrong outage ratings" }
+floor_share = { value = 0.05, why = "never below 5% of the highest output: avoids division by about zero in a full outage" }
+floor_mw = { value = 1, why = "MW: smallest capacity, avoids division by zero" }
+window_share = { value = 0.5, why = "a rolling peak or mean needs half its days" }
+
+[wind_sun]
+bins = { value = [-500, -100, -50, -20, -10, -5, -1, 1, 5, 10, 3000], why = "price bins of the curve, finer around zero where they switch off" }
+grid = { value = [-300, -75, -35, -15, -7, -3, 0, 3, 8, 50], why = "prices at which the zones' curves are averaged: about the middles of those bins" }
+min_hours = { value = 1500, why = "hours needed for a zone's curve" }
+min_bin_hours = { value = 12, why = "hours needed in a price bin" }
+min_forecast = { value = 0.02, why = "hours with a forecast below 2% of its peak are left out" }
+classes = { value = 12, why = "forecast-size classes for the normal output" }
+normal_price = { value = 10, why = "EUR/MWh: normal output is measured at prices above this" }
+off_margin = { value = 1, why = "EUR/MWh below the zone's lowest price of the past year, where wind and sun are off" }
+off_lowest = { value = -499, why = "EUR/MWh: that point never reaches the market limit" }
+
+[slope]
+first_day = { value = 2, why = "days before delivery: slopes are measured on deviations from the mean of D-2 .." }
+last_day = { value = 15, why = ".. to D-15 at the same hour: two weeks" }
+low = { value = 0.25, why = "lower limit on a slope factor; never reached in the tuning year" }
+high = { value = 3, why = "upper limit; never reached in the tuning year" }
+history_from = { value = "2023-07-20", why = "first day with a curve and a two-week level behind it" }
+first_month = { value = "2024-05-01", why = "first month with slope factors" }
+
+[level]
+first_day = { value = 2, why = "days before delivery: recent output is the mean at the same hour of D-2 .." }
+last_day = { value = 8, why = ".. to D-8: the seven newest days whose output is known at the gate, one full week" }
+nuclear_outage = { value = 1.0, why = "a known nuclear outage counts in full" }
+thermal_outage = { value = 0.5, why = "half of a known coal, gas or lignite outage is taken off level and capacity. Tuning year: no worse than none (-0.04 [-0.07, -0.01]); real / predicted price effect 0.95 [0.18, 1.60] with other shocks held apart, 0.64 [0.33, 0.93] without. At 0 such an outage could never move a price" }
+max_scale = { value = 3, why = "a level is scaled at most three times when a unit returns" }
+kept_from = { value = "2024-06-01", why = "first day for which a last known level is carried on" }
+
+[bids]
+grid_low = { value = [-500, -200, -100, -60, -40, -25, -15, -8, -4, -1, 1, 4, 8], why = "prices at which the bid curves are written down: finer where wind and sun switch off" }
+grid_middle = { value = [12, 200, 6], why = "from 12 to 200 in steps of 6, where most hours clear" }
+grid_upper = { value = [200, 320, 12], why = "from 200 to 320 in steps of 12" }
+grid_high = { value = [340, 380, 440, 520, 700, 1000, 2000, 4000], why = "coarser above; 4000 is the market limit" }
+response = { value = 0.0005, why = "share of mean load per EUR/MWh, zero at last week's mean price: response the curves do not show, chosen on the tuning year. Show scenarios at 0.0002-0.001 too" }
+response_days = { value = 365, why = "days of that mean load" }
+response_min_days = { value = 60, why = "days needed for it" }
+hold_load = { value = 1000, why = "MW: smallest mean load used for the response of a zone held at last week's net export" }
+hold_price_days = { value = 28, why = "days searched back for the newest settled price at the same hour" }
+
+[settle]
+day_mean = { value = 0.25, why = "EUR/MWh: a day is cleared again until the day mean used and the one found agree to this in every zone" }
+hour = { value = 1.0, why = "EUR/MWh: and no hour's price moved by this or more since the pass before" }
+passes = { value = 30, why = "most passes" }
+hour_battery = { value = 0.25, why = "EUR/MWh: with a battery added the hourly limit is tighter, its bids creep in small equal steps; at 1 EUR Greece stopped 2 to 4 EUR short" }
+passes_battery = { value = 40, why = "most passes with a battery; up to 27 are used" }
+fine_below = { value = 4, why = "EUR/MWh: coarse price steps until the day means agree to this" }
+coarse_step = { value = 1.0, why = "EUR/MWh: price step of the first passes" }
+fine_step = { value = 0.1, why = "EUR/MWh: price step of the last passes" }
+damping = { value = 0.5, why = "step towards the day mean found, until two passes show how the answer moves" }
+damping_low = { value = 0.25, why = "limits on that step once estimated per zone; they do not change the settled answer" }
+damping_high = { value = 1.0, why = "limits on that step" }
+slope_low = { value = -3.0, why = "limits on the estimated response of the day mean found to the one used" }
+slope_high = { value = 0.5, why = "limits on that response" }
+min_move = { value = 0.05, why = "EUR/MWh: no estimate from a smaller move" }
+
+[learning]
+first_day = { value = "2024-07-02", why = "first day cleared: two months of slope factors and levels behind it" }
+share = { value = 0.35, why = "part of yesterday's miss by which a zone's bids are moved" }
+pull_days = { value = 90, why = "days of past errors used to choose how far the published price is pulled to yesterday's" }
+pull_steps = { value = 10, why = "the pull is one of 0, 0.1 ... 1" }
+pull_shrink = { value = 14, why = "the pull is shrunk by n / (n + 14), n = days of past errors: little history, little pull" }
+
+[battery]
+round_trip = { value = 0.88, why = "share of the energy charged that comes back" }
+ramp = { value = 0.5, why = "a fleet goes from idle to full over half the day's price range; measured on Italian batteries" }
+range_hours = { value = 4, why = "that range: mean of the 4 dearest minus mean of the 4 cheapest hours" }
+min_ramp = { value = 2.0, why = "EUR/MWh: smallest ramp, for flat days" }
+max_use = { value = 0.95, why = "share of the day a battery can be charging or discharging" }
+damping = { value = 0.5, why = "its thresholds move half the way to the new prices in each pass" }

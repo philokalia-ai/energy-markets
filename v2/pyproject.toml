@@ -6,7 +6,7 @@ requires-python = ">=3.12"
 dependencies = ["duckdb==2.0.1", "highspy==1.16.1", "numpy==2.5.5", "pandas==3.1.2", "pyarrow==27.0.0"]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = ["pytest", "pytest-xdist"]
 
 [build-system]
 requires = ["hatchling"]
@@ -17,6 +17,7 @@ packages = ["euphemia_v2"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-n 4 --dist worksteal"
 
 [tool.ruff]
 line-length = 130
