@@ -27,4 +27,4 @@ them are not settled. `tests/faults.py` holds the 30 injected input faults.
 
 The clearing is a convex problem, so its own prices give a lower bound on the cost of any solution. `duality_gap` is the
 distance to that bound in EUR, computed from the full curves. It is zero only at the optimum and shrinks with the square of the
-price step: at the final step of 0.1 EUR/MWh it is 44 to 82 EUR a day on some 1.5 million MWh traded.
+price step: at the final step of 0.1 EUR/MWh it is 44 to 82 EUR a day on some 750,000 MWh traded between zones.
