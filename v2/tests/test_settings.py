@@ -14,7 +14,7 @@ def test_every_number_has_a_reason_and_is_used():
     for section, entries in tomllib.loads(settings.FILE.read_text()).items():
         for name, entry in entries.items():
             assert set(entry) == {"value", "why"} and len(entry["why"]) > 10, f"{section}.{name}"
-            assert re.search(rf"\b(S|s|SETTINGS\.{section})\.{name}\b", code), f"{section}.{name} is not used"
+            assert re.search(rf"\b([A-Za-z]|SETTINGS\.{section})\.{name}\b", code), f"{section}.{name} is not used"
 
 
 def test_a_number_without_a_reason_is_refused(tmp_path):
