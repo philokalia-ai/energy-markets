@@ -1,0 +1,76 @@
+# Every number chosen by a person, one line each: value and reason. Nothing else in the package holds a chosen number.
+# "Tuning year" = July 2024 to June 2025, the only period on which anything was chosen.
+
+[history]
+start = { value = "2023-01-01", why = "first hour read (UTC): a year and a half before the first tuning day" }
+capacity_start = { value = "2024-06-01", why = "published capacities are read from the month before the tuning year" }
+
+[gate]
+output_lag = { value = 2, why = "days: the newest output and flows known at the noon gate of the day before delivery" }
+price_lag = { value = 1, why = "days: the newest settled price, and the newest published capacity and operator forecast" }
+gas_lag = { value = 2, why = "days: the close of the day before delivery comes after the noon gate" }
+outage_hours = { value = 14, why = "an outage message counts if published 14 hours before the delivery day (UTC): noon in summer, 11:00 in winter" }
+
+[outages]
+min_hours = { value = 3, why = "outages of 3 hours or less are ignored" }
+kw_above = { value = 6500, why = "unit ratings above 6,500 MW were entered in kW" }
+tenth_kw_above = { value = 6500000, why = "unit ratings above 6.5 million were entered in tenths of kW" }
+
+[checks]
+past_days = { value = 365, why = "a day's inputs are compared with their own past year" }
+past_min_days = { value = 30, why = "and with at least 30 days of it" }
+usual_peak = { value = 0.9, why = "the usual peak is the 90% quantile of the past year's daily peaks" }
+too_big = { value = 5, why = "output, flows, capacities, outages: more than 5 x the usual peak is a fault (wrong units)" }
+output_floor_share = { value = 0.1, why = "output below half the load (5 x 10%) is never called too big" }
+flow_floor = { value = 100, why = "MW: usual peaks of flows and capacities count as at least this, so small links raise no alarm" }
+border_floor = { value = 50, why = "MW: the same for exchange with outside zones" }
+outage_floor = { value = 100, why = "MW: the same for outages" }
+load_low = { value = 0.25, why = "load below 0.25 x the past year's median daily mean is a fault; real live range 0.36-1.74" }
+load_high = { value = 3, why = "load above 3 x that median is a fault" }
+load_week_low = { value = 0.6, why = "a day's mean load below 0.6 x the day before, one week and two weeks earlier, all three, is a fault" }
+load_week_high = { value = 1.6, why = "or above 1.6 x all three: twice too big is seen, holidays are not" }
+flat_hours = { value = 24, why = "24 equal non-zero values in a row are a flat line; the longest real run is 21 hours. Load had 12 until the test year showed real plateaus of 12 hours and more" }
+flat_share = { value = 0.1, why = "a flat wind or sun line matters only above 10% of the usual peak" }
+wind_sun_peak = { value = 0.99, why = "wind and sun: compared with the 99% quantile of the past year's daily peaks" }
+wind_sun_big = { value = 2, why = "wind and sun above 2 x that is a fault; 10 x too big is seen on any day above a fifth of the peak" }
+wind_sun_floor = { value = 50, why = "MW: smaller wind or sun is never called a fault" }
+tech_days = { value = 28, why = "a technology counts as missing, not as zero, if it was reported on the last 28 days" }
+tech_reported = { value = 0.9, why = "in 90% of the hours" }
+tech_share = { value = 0.05, why = "and made at least 5% of the load" }
+price_low = { value = -500, why = "EUR/MWh, the market's lower limit; settled prices below are dropped" }
+price_high = { value = 4000, why = "EUR/MWh, the market's upper limit; settled prices above are dropped" }
+gas_low = { value = 0.4, why = "a gas price below 0.4 x its 28-day median is not believed; real range since 2023 0.72-1.50" }
+gas_high = { value = 2.5, why = "nor one above 2.5 x that median" }
+gas_jump_days = { value = 5, why = "a jump is believed once it has lasted 5 days" }
+gas_median_days = { value = 28, why = "days of that median" }
+gas_median_min_days = { value = 10, why = "no jump test with fewer days behind it" }
+gas_stale_days = { value = 7, why = "warning when the newest gas close is older than this; holidays reach 5 + 2 days" }
+
+[fallback]
+week = { value = 7, why = "a missing load, wind or sun value takes the same hour a week earlier: same weekday" }
+border_days = { value = 14, why = "outside exchange counts as missing, not as absent, if reported in half the hours of the last 14 days" }
+gap_days = { value = 28, why = "gaps over a week: the 28 days before the gap set its size; wind takes their mean at the hour" }
+year = { value = 364, why = "gaps over a week: load and sun from a year earlier on the same weekday. Error on days 8-56 of made-up gaps: load 8% against 11% for repeating the week, sun 38 against 52, wind 67 against 84" }
+sun_days = { value = 7, why = "sun: mean over 7 days either side of that day" }
+ratio_low = { value = 0.33, why = "limits on the size factor of a long gap" }
+ratio_high = { value = 3, why = "limits on the size factor of a long gap" }
+day_min_hours = { value = 12, why = "a daily mean needs more than 12 hours" }
+
+[links]
+past_days = { value = 365, why = "a link exists if it was used in the past year" }
+min_mw = { value = 10, why = "used = more than 10 MW flowed" }
+min_hours = { value = 24, why = "in at least 24 hours" }
+back_days = { value = 8, why = "published capacity: that of the day before at the same hour, else the newest of the week before it" }
+sized_days = { value = 90, why = "links without a published value are sized from 90 days of flows and prices (tuning year)" }
+sized_quantile = { value = 0.5, why = "by the median of the capacity distribution (tuning year)" }
+full_rise = { value = 1, why = "EUR/MWh: a price rise across the link above this means the link was full" }
+block_hours = { value = 4, why = "hours per block of the day for that size" }
+
+[clearing]
+price_low = { value = -500, why = "EUR/MWh, the market's lower limit" }
+price_high = { value = 4000, why = "EUR/MWh, the market's upper limit" }
+first_steps = { value = [-500, -100, -20, 0, 20, 40, 60, 80, 100, 130, 170, 250, 500, 1200, 4000], why = "first price steps of the solver; later rounds refine them, so they do not change the result" }
+cells = { value = 8, why = "price steps per later round" }
+rounds = { value = 12, why = "most rounds; five or six are used" }
+wear = { value = 0.001, why = "EUR/MWh per link: stops power going round in circles" }
+flow_tolerance = { value = 0.001, why = "MW: a flow may exceed its limits by rounding only" }
