@@ -85,6 +85,37 @@ def simulate(seed=1):
     return dict(h=h, load=load, wind=wind, sun=sun, price=price, output=output, pumping=pumping, flow=flow)
 
 
+# units reported one by one: (zone, technology): share of the output, EUR/MWh by which each runs earlier, days until published
+UNITS = {
+    ("DE_LU", "gas"): "Fossil Gas",
+    ("PL", "coal"): "Fossil Hard coal",
+    ("FR", "nuclear"): "Nuclear",
+    ("AT", "reservoir"): "Hydro Water Reservoir",
+}
+UNIT_PARTS = [(0.45, 25, 3), (0.3, 0, 3), (0.15, -25, 7)]  # the rest, a tenth, is not reported by unit
+
+
+def unit_rows(w):
+    """Hourly output per unit from May 2023 on, up to each unit's newest published day before 11 July 2024."""
+    h, common, rows = w["h"], np.mean(list(w["price"].values()), 0), []
+    for (zone, short), name in UNITS.items():
+        total = w["output"][name, zone]
+        pull = np.array([p * share(common + early, *CURVES[name][:2]) for p, early, _ in UNIT_PARTS])
+        for k, (_, _, lag) in enumerate(UNIT_PARTS):
+            known = (h >= "2023-05-01") & (h < pd.Timestamp(LAST) + pd.Timedelta(days=2 - lag))
+            mw = (0.9 * total * pull[k] / pull.sum(0)).round(1)
+            code = "U1" if (zone, k) == ("FR", 0) else f"{zone}-{short}-{k + 1}"
+            rows.append(pd.DataFrame(dict(date_time_utc=h[known], area_map_code=zone, generation_unit_code=code,
+                                          generation_unit_type=name, actual_generation_output_mw=mw[known])))  # fmt: skip
+    closed = h[(h >= "2023-05-01") & (h < "2023-07-01")]  # a unit that stopped more than a year before the days tested
+    rows.append(
+        rows[0]
+        .iloc[: len(closed)]
+        .assign(date_time_utc=closed, generation_unit_code="DE_LU-gas-closed", actual_generation_output_mw=100.0)
+    )
+    return pd.concat(rows).assign(resolution_code="PT60M", area_type_code="BZN", update_time_utc=pd.Timestamp("2024-01-01"))
+
+
 def zone_rows(h, values, column, **extra):
     """{zone: series} -> long table with the columns common to the ENTSO-E tables."""
     parts = [pd.DataFrame({"date_time_utc": h, "area_map_code": z, column: v} | extra) for z, v in values.items()]
@@ -131,6 +162,7 @@ def tables(w):
     small = [
         pd.DataFrame(dict(date_time_utc=h) | ends("FR", g, np.full(len(h), 100.0))) for g in ("GB", "GB_IFA")
     ]  # GB_IFA repeats GB
+    t["entsoe.actual_generation_output_per_generation_unit"] = unit_rows(w)
     t["entsoe.physical_flows"] = pd.concat(flows + small).assign(
         resolution_code="PT60M", out_area_type_code="BZN", in_area_type_code="BZN", update_time_utc=noon
     )
